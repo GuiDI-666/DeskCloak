@@ -101,8 +101,10 @@ fn run_self_test() {
         .nth(1)
         .unwrap_or_else(|| "deskcloak_selftest.txt".into());
 
-    let mut cfg = AppConfig::default();
-    cfg.enabled = true;
+    let cfg = AppConfig {
+        enabled: true,
+        ..Default::default()
+    };
     let shared_font = load_system_cjk_font_bytes();
 
     // 1. 测试高清假桌面离线渲染质量与性能

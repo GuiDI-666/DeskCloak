@@ -429,7 +429,7 @@ unsafe fn hicon_to_rgba(hicon: HICON) -> Option<(u32, u32, Vec<u8>)> {
             if rows == 0 {
                 None
             } else {
-                let has_alpha = bgra.chunks_exact(4).any(|px| px[3] != 0);
+                let has_alpha = bgra.as_chunks::<4>().0.iter().any(|px| px[3] != 0);
                 let mut mask_bits = Vec::new();
                 if !has_alpha && !hbm_mask.is_null() {
                     let hdc2 = CreateCompatibleDC(null_mut());
@@ -486,7 +486,7 @@ unsafe fn hicon_to_rgba(hicon: HICON) -> Option<(u32, u32, Vec<u8>)> {
 fn rgba_to_premul_pixmap(w: u32, h: u32, rgba: &[u8]) -> Option<Pixmap> {
     let mut pm = Pixmap::new(w, h)?;
     let pixels = pm.pixels_mut();
-    for (i, chunk) in rgba.chunks_exact(4).enumerate() {
+    for (i, chunk) in rgba.as_chunks::<4>().0.iter().enumerate() {
         if i >= pixels.len() {
             break;
         }
@@ -531,8 +531,10 @@ fn render_fallback_vector_icon(icon: BuiltinIcon, size: u32) -> Pixmap {
             let mut paint = Paint::default();
             paint.set_color(c);
             paint.anti_alias = true;
-            let mut stroke = Stroke::default();
-            stroke.width = lw;
+            let stroke = Stroke {
+                width: lw,
+                ..Default::default()
+            };
             pm.stroke_path(&path, &paint, &stroke, tf, None);
         }
     };
@@ -712,7 +714,7 @@ pub fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_
         let rect = Rect::from_xywh(x, y, w, h)?;
         return Some(PathBuilder::from_rect(rect));
     }
-    let k = 0.55228475 * r;
+    let k = 0.552_284_8 * r;
     let mut pb = PathBuilder::new();
     pb.move_to(x + r, y);
     pb.line_to(x + w - r, y);
@@ -742,7 +744,11 @@ mod tests {
             let (w, h, rgba) =
                 extract_native_windows_builtin_rgba(icon).expect("native windows icon");
             assert!(w >= 32 && h >= 32, "icon {:?} too small: {}x{}", icon, w, h);
-            assert!(rgba.chunks_exact(4).any(|px| px[3] > 0), "icon {:?} fully transparent", icon);
+            assert!(
+                rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 0),
+                "icon {:?} fully transparent",
+                icon
+            );
         }
     }
 

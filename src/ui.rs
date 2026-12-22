@@ -2989,8 +2989,10 @@ mod ui_interaction_tests {
 
     fn make_headless_app(cfg_path: std::path::PathBuf) -> (egui::Context, DeskCloakApp) {
         let ctx = egui::Context::default();
-        let mut config = AppConfig::default();
-        config.enabled = false; // 单元测试不修改真实屏幕叠加层
+        let config = AppConfig {
+            enabled: false, // 单元测试不修改真实屏幕叠加层
+            ..Default::default()
+        };
         apply_egui_theme(&ctx, config.ui_theme);
         let engine = OverlayEngineHandle::start(config.clone(), None);
         let app = DeskCloakApp {

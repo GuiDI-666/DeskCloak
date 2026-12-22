@@ -2,45 +2,30 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// 控制台界面主题（默认明亮浅色，支持顶栏一键切换）
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum UiTheme {
+    #[default]
     Light,
     Dark,
 }
 
-impl Default for UiTheme {
-    fn default() -> Self {
-        Self::Light
-    }
-}
-
 /// 本机肉眼看到的视觉模式（不影响录屏软件，录屏软件始终只看假桌面）
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum LocalViewMode {
     /// 完整真实桌面：本机肉眼 100% 看到自己的原壁纸与原图标，与平时无异
+    #[default]
     FullRealDesktop,
     /// 透视叠加模式：本机肉眼看到“假桌面底图/摆件 + 悬浮真实图标”，方便对照假桌面布局同时照常点击真图标
     RealIconsOverFake,
 }
 
-impl Default for LocalViewMode {
-    fn default() -> Self {
-        Self::FullRealDesktop
-    }
-}
-
 /// 壁纸填充方式
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum WallpaperFit {
+    #[default]
     Cover,
     Contain,
     Stretch,
-}
-
-impl Default for WallpaperFit {
-    fn default() -> Self {
-        Self::Cover
-    }
 }
 
 /// 背景类型标识
@@ -365,6 +350,7 @@ pub struct DesktopIconGrid {
 }
 
 impl DesktopIconGrid {
+    #[allow(clippy::too_many_arguments)]
     pub fn from_monitor(
         mon_w: i32,
         mon_h: i32,
@@ -655,8 +641,7 @@ impl AppConfig {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let json = serde_json::to_string_pretty(self)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        let json = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, &json)?;
         if std::fs::rename(&tmp, path).is_err() {

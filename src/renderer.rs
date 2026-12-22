@@ -204,8 +204,10 @@ impl DesktopRenderer {
                     SpreadMode::Pad,
                     Transform::identity(),
                 ) {
-                    let mut paint = Paint::default();
-                    paint.shader = shader;
+                    let paint = Paint {
+                        shader,
+                        ..Default::default()
+                    };
                     if let Some(rect) = Rect::from_xywh(0.0, 0.0, w as f32, h as f32) {
                         pm.fill_rect(rect, &paint, Transform::identity(), None);
                     }
@@ -907,6 +909,7 @@ fn fill_rounded_rect(canvas: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stroke_rounded_rect(
     canvas: &mut Pixmap,
     x: f32,
@@ -918,11 +921,15 @@ fn stroke_rounded_rect(
     width: f32,
 ) {
     if let Some(path) = rounded_rect_path(x, y, w, h, r) {
-        let mut paint = Paint::default();
+        let mut paint = Paint {
+            anti_alias: true,
+            ..Default::default()
+        };
         paint.set_color(color);
-        paint.anti_alias = true;
-        let mut stroke = Stroke::default();
-        stroke.width = width;
+        let stroke = Stroke {
+            width,
+            ..Default::default()
+        };
         canvas.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
     }
 }
@@ -945,8 +952,10 @@ fn draw_subtle_grid(canvas: &mut Pixmap, w: u32, h: u32) {
     if let Some(path) = pb.finish() {
         let mut paint = Paint::default();
         paint.set_color(Color::from_rgba8(255, 255, 255, 11));
-        let mut stroke = Stroke::default();
-        stroke.width = 1.0;
+        let stroke = Stroke {
+            width: 1.0,
+            ..Default::default()
+        };
         canvas.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
     }
 }
@@ -978,6 +987,7 @@ fn draw_fitted_pixmap(dst: &mut Pixmap, src: &Pixmap, fit: WallpaperFit) {
     dst.draw_pixmap(0, 0, src.as_ref(), &paint, tf, None);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_pixmap_in_rect(
     dst: &mut Pixmap,
     src: &Pixmap,
@@ -1002,15 +1012,17 @@ fn draw_pixmap_in_rect(
         };
         dst.draw_pixmap(0, 0, src.as_ref(), &paint, tf, None);
     } else if let Some(path) = rounded_rect_path(x, y, w, h, corner_radius) {
-        let mut paint = Paint::default();
-        paint.anti_alias = true;
-        paint.shader = tiny_skia::Pattern::new(
-            src.as_ref(),
-            SpreadMode::Pad,
-            FilterQuality::Bilinear,
-            opacity,
-            tf,
-        );
+        let paint = Paint {
+            anti_alias: true,
+            shader: tiny_skia::Pattern::new(
+                src.as_ref(),
+                SpreadMode::Pad,
+                FilterQuality::Bilinear,
+                opacity,
+                tf,
+            ),
+            ..Default::default()
+        };
         dst.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
     }
 }
@@ -1018,7 +1030,7 @@ fn draw_pixmap_in_rect(
 fn rgba_to_premul_pixmap(w: u32, h: u32, rgba: &[u8]) -> Option<Pixmap> {
     let mut pm = Pixmap::new(w, h)?;
     let pixels = pm.pixels_mut();
-    for (i, chunk) in rgba.chunks_exact(4).enumerate() {
+    for (i, chunk) in rgba.as_chunks::<4>().0.iter().enumerate() {
         if i >= pixels.len() {
             break;
         }
