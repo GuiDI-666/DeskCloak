@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.4.4 (2026-12-22)
+
+* 修复 OBS（WGC 显示器采集）下控制台窗口隐藏到系统托盘后再重新打开时变成纯黑矩形窗口的问题：在窗口恢复可见时原子重置 `WDA_NONE → WDA_EXCLUDEFROMCAPTURE` 绕过 Windows 11 DWM 合成器退化缺陷，并同步刷新引擎侧状态。
+* 为 `DeskCloak.exe` 嵌入多分辨率高清 Windows 软件图标（`16/24/32/48/64/128/256 px` `assets/deskcloak.ico`）与完整 PE 版本元数据（`build.rs`），并与窗口标题栏/任务栏图标保持 100% 视觉一致。
+
 ## v0.4.3 (2026-12-22)
 
 * 将持久化配置文件与窗口状态统一迁移至系统临时目录 `%TEMP%\DeskCloak\`（`deskcloak_config.json` 与 `app.ron`），直接把 `DeskCloak.exe` 放在桌面或任意文件夹运行都不会产生附带文件。

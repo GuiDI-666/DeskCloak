@@ -142,18 +142,30 @@ pub fn acquire_single_instance_or_activate() -> Option<isize> {
 }
 
 /// 对外部控制台窗口设置/取消反录屏（WDA_EXCLUDEFROMCAPTURE）
+///
+/// Windows 11 DWM 在窗口经过 `SW_HIDE -> SW_SHOW`（如隐藏到托盘后再重开）时，
+/// 虽仍报告 `0x11`，但内部合成器会退化为纯黑矩形；先原子清零再立刻重设可彻底消除黑屏窗口。
 pub fn set_window_capture_excluded(hwnd: isize, excluded: bool) -> bool {
     if hwnd == 0 {
         return false;
     }
     unsafe {
-        let flag = if excluded {
-            WDA_EXCLUDEFROMCAPTURE
+        let h = hwnd as HWND;
+        if excluded {
+            let _ = SetWindowDisplayAffinity(h, WDA_NONE);
+            SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE) != 0
         } else {
-            WDA_NONE
-        };
-        SetWindowDisplayAffinity(hwnd as HWND, flag) != 0
+            SetWindowDisplayAffinity(h, WDA_NONE) != 0
+        }
     }
+}
+
+/// 查询指定 Win32 窗口当前是否可见
+pub fn is_window_visible(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    unsafe { IsWindowVisible(hwnd as HWND) != 0 }
 }
 
 /// 按浅色/深色主题动态同步 Windows 11 原生标题栏外观与底色，彻底消除割裂感
@@ -294,8 +306,8 @@ pub fn find_editor_hwnd() -> Option<isize> {
     }
 }
 
-/// 将隐藏或最小化的编辑器窗口立即拉回前台
-pub fn wake_editor_window(hwnd: isize) {
+/// 将隐藏或最小化的编辑器窗口立即拉回前台，并重置反录屏状态防止 Win11 DWM 黑屏退化
+pub fn wake_editor_window(hwnd: isize, exclude_from_capture: bool) {
     if hwnd == 0 {
         return;
     }
@@ -303,6 +315,10 @@ pub fn wake_editor_window(hwnd: isize) {
         let h = hwnd as HWND;
         ShowWindow(h, SW_SHOW);
         ShowWindow(h, SW_RESTORE);
+        if exclude_from_capture {
+            let _ = SetWindowDisplayAffinity(h, WDA_NONE);
+            let _ = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
+        }
         SetForegroundWindow(h);
     }
 }
@@ -1286,6 +1302,10 @@ impl EngineState {
                 let hwnd = self.editor_hwnd.load(Ordering::SeqCst);
                 if hwnd != 0 {
                     ShowWindow(hwnd as HWND, SW_SHOW);
+                    if self.config.exclude_editor_from_capture {
+                        let _ = SetWindowDisplayAffinity(hwnd as HWND, WDA_NONE);
+                        let _ = SetWindowDisplayAffinity(hwnd as HWND, WDA_EXCLUDEFROMCAPTURE);
+                    }
                     PostMessageW(hwnd as HWND, WM_CLOSE, 0, 0);
                 } else {
                     PostQuitMessage(0);
@@ -1307,7 +1327,7 @@ impl EngineState {
 
     fn notify_show_editor(&self) {
         let hwnd = self.editor_hwnd.load(Ordering::SeqCst);
-        wake_editor_window(hwnd);
+        wake_editor_window(hwnd, self.config.exclude_editor_from_capture);
         self.send_tray_event(TrayEvent::ShowEditor);
     }
 

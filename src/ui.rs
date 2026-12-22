@@ -4,7 +4,8 @@ use crate::model::{
 };
 use crate::overlay::{
     apply_window_titlebar_theme, capture_monitor_as_recorder, capture_window_rgba,
-    find_editor_hwnd, set_window_capture_excluded, MonitorInfo, OverlayEngineHandle, TrayEvent,
+    find_editor_hwnd, is_window_visible, set_window_capture_excluded, MonitorInfo,
+    OverlayEngineHandle, TrayEvent,
 };
 use crate::renderer::{probe_image_info, DesktopRenderer};
 use crate::widgets::{
@@ -56,6 +57,8 @@ pub struct DeskCloakApp {
     applied_theme: Option<UiTheme>,
     applied_titlebar_theme: Option<UiTheme>,
     applied_editor_affinity: Option<bool>,
+    editor_was_visible: bool,
+    affinity_refresh_frames: u8,
     selected_item_id: Option<u64>,
     selected_monitor_idx: usize,
     drag_mode: Option<DragMode>,
@@ -113,6 +116,8 @@ impl DeskCloakApp {
             applied_theme: Some(initial_theme),
             applied_titlebar_theme: None,
             applied_editor_affinity: None,
+            editor_was_visible: false,
+            affinity_refresh_frames: 0,
             selected_item_id: first_sel,
             selected_monitor_idx: 0,
             drag_mode: None,
@@ -196,13 +201,27 @@ impl DeskCloakApp {
             );
             self.applied_titlebar_theme = Some(self.config.ui_theme);
         }
-        if self.editor_hwnd != 0
-            && self.ui_shot_path.is_none()
-            && self.applied_editor_affinity != Some(self.config.exclude_editor_from_capture)
-        {
-            set_window_capture_excluded(self.editor_hwnd, self.config.exclude_editor_from_capture);
-            self.applied_editor_affinity = Some(self.config.exclude_editor_from_capture);
+        let now_visible = self.editor_hwnd != 0 && is_window_visible(self.editor_hwnd);
+        if self.editor_hwnd != 0 && self.ui_shot_path.is_none() && now_visible {
+            let became_visible = !self.editor_was_visible;
+            let need_apply =
+                self.applied_editor_affinity != Some(self.config.exclude_editor_from_capture)
+                    || (became_visible && self.config.exclude_editor_from_capture)
+                    || (self.affinity_refresh_frames > 0
+                        && self.config.exclude_editor_from_capture);
+            if need_apply {
+                set_window_capture_excluded(
+                    self.editor_hwnd,
+                    self.config.exclude_editor_from_capture,
+                );
+                self.applied_editor_affinity = Some(self.config.exclude_editor_from_capture);
+            }
+            if self.affinity_refresh_frames > 0 {
+                self.affinity_refresh_frames -= 1;
+                ctx.request_repaint();
+            }
         }
+        self.editor_was_visible = now_visible;
     }
 
     fn handle_tray_events(&mut self, ctx: &egui::Context) {
@@ -212,6 +231,9 @@ impl DeskCloakApp {
                     ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    self.editor_was_visible = false;
+                    self.affinity_refresh_frames = 3;
+                    ctx.request_repaint();
                 }
                 TrayEvent::SetEnabled(en) => {
                     self.config.enabled = en;
@@ -595,6 +617,7 @@ impl DeskCloakApp {
                         )
                         .clicked()
                         {
+                            self.editor_was_visible = false;
                             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
                         }
 
@@ -641,6 +664,7 @@ impl DeskCloakApp {
                         .on_hover_text("开启后，录屏中途打开控制台调整假桌面也不会被 OBS 拍到")
                         .changed()
                         {
+                            self.push_to_engine_now();
                             self.save_config_now();
                         }
                         ui.label(
@@ -2667,6 +2691,7 @@ impl eframe::App for DeskCloakApp {
 
         if ctx.input(|i| i.viewport().close_requested()) && !self.really_quit {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.editor_was_visible = false;
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
             self.save_config_now();
         }
@@ -3015,6 +3040,8 @@ mod ui_interaction_tests {
             applied_theme: Some(UiTheme::Light),
             applied_titlebar_theme: Some(UiTheme::Light),
             applied_editor_affinity: Some(true),
+            editor_was_visible: true,
+            affinity_refresh_frames: 0,
             selected_item_id: None,
             selected_monitor_idx: 0,
             drag_mode: None,

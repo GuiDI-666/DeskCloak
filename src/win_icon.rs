@@ -3,7 +3,8 @@ use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use tiny_skia::{
-    Color, FillRule, Paint, PathBuilder, Pixmap, PremultipliedColorU8, Rect, Stroke, Transform,
+    Color, FillRule, GradientStop, LinearGradient, Paint, PathBuilder, Pixmap, Point,
+    PremultipliedColorU8, Rect, SpreadMode, Stroke, Transform,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
@@ -614,35 +615,112 @@ pub fn create_tray_hicon(active: bool) -> HICON {
     pixmap_to_hicon(&pm)
 }
 
+/// 渲染 DeskCloak 统一高精度品牌图标（双层隐身桌面徽标，支持 16..=256 任意分辨率）
+pub fn render_app_icon_pixmap(sz: u32) -> Pixmap {
+    let mut pm = Pixmap::new(sz, sz).unwrap();
+    let s = sz as f32 / 64.0;
+    let tf = Transform::from_scale(s, s);
+
+    // 1. 圆角方圆底板（深靛蓝 → 皇家蓝对角渐变，Win11 应用图标标准留白比例）
+    if let Some(path) = rounded_rect_path(3.0, 3.0, 58.0, 58.0, 15.0) {
+        let mut p = Paint::default();
+        if let Some(grad) = LinearGradient::new(
+            Point::from_xy(4.0, 4.0),
+            Point::from_xy(60.0, 60.0),
+            vec![
+                GradientStop::new(0.0, Color::from_rgba8(37, 99, 235, 255)),
+                GradientStop::new(0.55, Color::from_rgba8(29, 78, 216, 255)),
+                GradientStop::new(1.0, Color::from_rgba8(15, 23, 42, 255)),
+            ],
+            SpreadMode::Pad,
+            Transform::identity(),
+        ) {
+            p.shader = grad;
+        } else {
+            p.set_color(Color::from_rgba8(37, 99, 235, 255));
+        }
+        p.anti_alias = true;
+        pm.fill_path(&path, &p, FillRule::Winding, tf, None);
+    }
+
+    // 2. 顶部内高光描边（微弱玻璃质感）
+    if let Some(path) = rounded_rect_path(4.0, 4.0, 56.0, 56.0, 14.0) {
+        let mut p = Paint::default();
+        p.set_color(Color::from_rgba8(255, 255, 255, 42));
+        p.anti_alias = true;
+        let st = Stroke {
+            width: 1.4,
+            ..Default::default()
+        };
+        pm.stroke_path(&path, &p, &st, tf, None);
+    }
+
+    // 3. 后层：真实桌面磨砂白窗（带左上角两颗微缩图标暗示“原生桌面”）
+    if let Some(path) = rounded_rect_path(11.5, 13.5, 29.0, 22.0, 4.8) {
+        let mut p = Paint::default();
+        p.set_color(Color::from_rgba8(248, 250, 252, 240));
+        p.anti_alias = true;
+        pm.fill_path(&path, &p, FillRule::Winding, tf, None);
+    }
+    for iy in [17.2_f32, 24.0_f32] {
+        if let Some(path) = rounded_rect_path(15.0, iy, 4.4, 4.4, 1.2) {
+            let mut p = Paint::default();
+            p.set_color(Color::from_rgba8(96, 165, 250, 230));
+            p.anti_alias = true;
+            pm.fill_path(&path, &p, FillRule::Winding, tf, None);
+        }
+    }
+
+    // 4. 前层投影 + 曜石黑监视器外框（代表录屏端采集到的假桌面隐身层）
+    if let Some(path) = rounded_rect_path(22.5, 25.5, 31.0, 24.5, 5.8) {
+        let mut p = Paint::default();
+        p.set_color(Color::from_rgba8(2, 6, 23, 125));
+        p.anti_alias = true;
+        pm.fill_path(&path, &p, FillRule::Winding, tf, None);
+    }
+    if let Some(path) = rounded_rect_path(21.5, 23.5, 31.0, 24.5, 5.8) {
+        let mut p = Paint::default();
+        p.set_color(Color::from_rgba8(11, 18, 32, 248));
+        p.anti_alias = true;
+        pm.fill_path(&path, &p, FillRule::Winding, tf, None);
+    }
+
+    // 5. 前层翡翠绿渐变隐身屏幕
+    if let Some(path) = rounded_rect_path(24.5, 26.5, 25.0, 18.5, 3.6) {
+        let mut p = Paint::default();
+        if let Some(grad) = LinearGradient::new(
+            Point::from_xy(24.5, 26.5),
+            Point::from_xy(49.5, 45.0),
+            vec![
+                GradientStop::new(0.0, Color::from_rgba8(52, 211, 153, 255)),
+                GradientStop::new(1.0, Color::from_rgba8(5, 150, 105, 255)),
+            ],
+            SpreadMode::Pad,
+            Transform::identity(),
+        ) {
+            p.shader = grad;
+        } else {
+            p.set_color(Color::from_rgba8(16, 185, 129, 255));
+        }
+        p.anti_alias = true;
+        pm.fill_path(&path, &p, FillRule::Winding, tf, None);
+    }
+
+    // 6. 假桌面右上角微缩时钟胶囊（极简高识别度细节）
+    if let Some(path) = rounded_rect_path(38.0, 29.5, 8.8, 4.0, 1.8) {
+        let mut p = Paint::default();
+        p.set_color(Color::from_rgba8(255, 255, 255, 215));
+        p.anti_alias = true;
+        pm.fill_path(&path, &p, FillRule::Winding, tf, None);
+    }
+
+    pm
+}
+
 /// 生成 egui 窗口图标数据 (RGBA, width, height)
 pub fn app_window_icon_rgba() -> (Vec<u8>, u32, u32) {
     let sz = 64u32;
-    let mut pm = Pixmap::new(sz, sz).unwrap();
-    let tf = Transform::from_scale(2.0, 2.0);
-    if let Some(path) = rounded_rect_path(2.0, 2.0, 28.0, 28.0, 8.0) {
-        let mut p = Paint::default();
-        p.set_color(Color::from_rgba8(37, 99, 235, 255));
-        p.anti_alias = true;
-        pm.fill_path(&path, &p, FillRule::Winding, tf, None);
-    }
-    if let Some(path) = rounded_rect_path(7.0, 8.0, 14.0, 11.0, 2.5) {
-        let mut p = Paint::default();
-        p.set_color(Color::from_rgba8(255, 255, 255, 245));
-        p.anti_alias = true;
-        pm.fill_path(&path, &p, FillRule::Winding, tf, None);
-    }
-    if let Some(path) = rounded_rect_path(12.0, 13.0, 13.0, 10.0, 2.5) {
-        let mut p = Paint::default();
-        p.set_color(Color::from_rgba8(15, 23, 42, 235));
-        p.anti_alias = true;
-        pm.fill_path(&path, &p, FillRule::Winding, tf, None);
-    }
-    if let Some(path) = rounded_rect_path(13.5, 14.5, 10.0, 7.0, 1.5) {
-        let mut p = Paint::default();
-        p.set_color(Color::from_rgba8(16, 185, 129, 255));
-        p.anti_alias = true;
-        pm.fill_path(&path, &p, FillRule::Winding, tf, None);
-    }
+    let pm = render_app_icon_pixmap(sz);
     let mut out = vec![0u8; (sz * sz * 4) as usize];
     for (i, px) in pm.pixels().iter().enumerate() {
         let a = px.alpha();
@@ -656,6 +734,56 @@ pub fn app_window_icon_rgba() -> (Vec<u8>, u32, u32) {
         out[i * 4 + 3] = a;
     }
     (out, sz, sz)
+}
+
+/// 将指定分辨率列表编码为标准 Windows 多尺寸 PNG-in-ICO 字节流
+#[cfg(test)]
+pub fn encode_app_ico_bytes(sizes: &[u32]) -> Vec<u8> {
+    let mut pngs: Vec<(u32, Vec<u8>)> = Vec::with_capacity(sizes.len());
+    for &sz in sizes {
+        let pm = render_app_icon_pixmap(sz);
+        let mut rgba = vec![0u8; (sz * sz * 4) as usize];
+        for (i, px) in pm.pixels().iter().enumerate() {
+            let a = px.alpha();
+            if a == 0 {
+                continue;
+            }
+            let c = px.demultiply();
+            rgba[i * 4] = c.red();
+            rgba[i * 4 + 1] = c.green();
+            rgba[i * 4 + 2] = c.blue();
+            rgba[i * 4 + 3] = a;
+        }
+        let img = image::RgbaImage::from_raw(sz, sz, rgba).unwrap();
+        let mut buf = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut buf, image::ImageFormat::Png).unwrap();
+        pngs.push((sz, buf.into_inner()));
+    }
+
+    let count = pngs.len() as u16;
+    let mut out = Vec::new();
+    // ICONDIR header (6 bytes)
+    out.extend_from_slice(&0u16.to_le_bytes()); // reserved
+    out.extend_from_slice(&1u16.to_le_bytes()); // type = ICO
+    out.extend_from_slice(&count.to_le_bytes());
+
+    let mut offset = 6u32 + 16u32 * (count as u32);
+    for (sz, data) in &pngs {
+        let dim = if *sz >= 256 { 0u8 } else { *sz as u8 };
+        out.push(dim); // width
+        out.push(dim); // height
+        out.push(0); // color palette
+        out.push(0); // reserved
+        out.extend_from_slice(&1u16.to_le_bytes()); // color planes
+        out.extend_from_slice(&32u16.to_le_bytes()); // bits per pixel
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&offset.to_le_bytes());
+        offset += data.len() as u32;
+    }
+    for (_, data) in &pngs {
+        out.extend_from_slice(data);
+    }
+    out
 }
 
 fn pixmap_to_hicon(pm: &Pixmap) -> HICON {
@@ -770,5 +898,45 @@ mod tests {
             resolve_desktop_display_name(r"C:\Tools\OBS.exe", Some("OBS.exe")),
             "OBS"
         );
+    }
+
+    #[test]
+    fn test_app_icon_and_ico_asset() {
+        let (rgba, w, h) = app_window_icon_rgba();
+        assert_eq!((w, h), (64, 64));
+        assert!(rgba.as_chunks::<4>().0.iter().any(|px| px[3] == 255));
+
+        let ico_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets")
+            .join("deskcloak.ico");
+
+        if std::env::var("DESKCLOAK_REGEN_ICO").is_ok() {
+            if let Some(parent) = ico_path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            let bytes = encode_app_ico_bytes(&[16, 24, 32, 48, 64, 128, 256]);
+            std::fs::write(&ico_path, &bytes).unwrap();
+            if let Ok(preview_path) = std::env::var("DESKCLOAK_PREVIEW_PNG") {
+                let pm = render_app_icon_pixmap(256);
+                let mut out = vec![0u8; (256 * 256 * 4) as usize];
+                for (i, px) in pm.pixels().iter().enumerate() {
+                    let a = px.alpha();
+                    if a == 0 {
+                        continue;
+                    }
+                    let c = px.demultiply();
+                    out[i * 4] = c.red();
+                    out[i * 4 + 1] = c.green();
+                    out[i * 4 + 2] = c.blue();
+                    out[i * 4 + 3] = a;
+                }
+                let img = image::RgbaImage::from_raw(256, 256, out).unwrap();
+                img.save(preview_path).unwrap();
+            }
+        }
+
+        let ico_bytes = std::fs::read(&ico_path).expect("assets/deskcloak.ico must exist");
+        assert!(ico_bytes.len() > 1000, "ico file unexpectedly small");
+        assert_eq!(&ico_bytes[0..6], &[0, 0, 1, 0, 7, 0], "valid 7-size ICO header");
     }
 }
