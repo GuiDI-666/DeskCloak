@@ -2065,11 +2065,6 @@ impl DeskCloakApp {
                             self.mark_changed(true);
                             self.set_toast("已按 Windows 原生桌面网格整齐排列图标");
                         }
-                        ui.label(
-                            RichText::new("拖入图片或 .lnk/.exe 可直接摆放")
-                                .size(12.0)
-                                .color(pal.text_muted),
-                        );
                     });
                 });
 
@@ -2125,6 +2120,17 @@ impl DeskCloakApp {
 
                 if let Some(mon) = &active_mon {
                     draw_taskbar_guide(painter, canvas_rect, mon);
+                }
+
+                // 在监视器边框下方的空白区居中显示拖放提示，永不与顶栏或底栏重叠
+                if work_rect.bottom() - canvas_rect.bottom() >= 34.0 {
+                    painter.text(
+                        Pos2::new(canvas_rect.center().x, canvas_rect.bottom() + 24.0),
+                        Align2::CENTER_CENTER,
+                        "支持直接拖入图片、.lnk 快捷方式或 .exe 到画布摆放 · 按住 Shift 拖图设为壁纸",
+                        FontId::proportional(11.5),
+                        pal.text_muted,
+                    );
                 }
 
                 let resp = ui.interact(
@@ -2579,24 +2585,23 @@ impl DeskCloakApp {
 
                 ui.add_space(6.0);
                 let st = self.engine.status();
+                let active_toast = self
+                    .toast_msg
+                    .as_ref()
+                    .filter(|(_, t)| t.elapsed() < Duration::from_secs(4))
+                    .map(|(msg, _)| msg.as_str());
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "{} · 已护航 {} 块屏幕",
-                            st.desktop_desc, st.active_overlay_count
-                        ))
-                        .size(12.0)
-                        .color(pal.text_muted),
-                    );
-                    if let Some((msg, t)) = &self.toast_msg {
-                        if t.elapsed() < Duration::from_secs(4) {
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.label(RichText::new(msg).size(12.0).color(pal.positive));
-                                },
-                            );
-                        }
+                    if let Some(msg) = active_toast {
+                        ui.label(RichText::new(msg).size(12.0).color(pal.positive));
+                    } else {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · 已护航 {} 块屏幕",
+                                st.desktop_desc, st.active_overlay_count
+                            ))
+                            .size(12.0)
+                            .color(pal.text_muted),
+                        );
                     }
                 });
             });

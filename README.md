@@ -1,8 +1,31 @@
 # DeskCloak · 录屏隐身假桌面
 
+[![Release](https://img.shields.io/github/v/release/GuiDI-666/DeskCloak?style=flat-square&color=2563EB)](https://github.com/GuiDI-666/DeskCloak/releases)
+[![Build](https://img.shields.io/github/actions/workflow/status/GuiDI-666/DeskCloak/release.yml?style=flat-square&label=CI%20%2F%20Build)](https://github.com/GuiDI-666/DeskCloak/actions)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%202004%2B%20%2F%2011-0078D4?style=flat-square)](https://github.com/GuiDI-666/DeskCloak/releases)
+[![License](https://img.shields.io/github/license/GuiDI-666/DeskCloak?style=flat-square)](LICENSE)
+
 **DeskCloak** 是一款使用 **Rust** 开发的轻量级 Windows 单文件 `.exe` 小工具（仅 ~4.6 MB，免安装、零外部运行库依赖）。
 
 当你使用 **OBS、腾讯会议、微信/QQ 录屏、飞书共享、Win+G、剪映** 等软件录屏或共享屏幕时，**观众看到的永远是你自定义摆放好的干净假桌面，而你自己肉眼看到的依然是原本的真实桌面——点击、双击、拖拽、框选桌面图标完全不受影响，全程无需来回切换。**
+
+> **[前往 Releases 下载最新单文件 DeskCloak.exe →](https://github.com/GuiDI-666/DeskCloak/releases/latest)**
+
+---
+
+## 界面与效果预览
+
+### 清爽浅色控制台（默认主题 · 所见即所得假桌面摆放）
+
+![DeskCloak 浅色控制台界面](docs/preview-light.png)
+
+### 低噪深色控制台（右上角一键切换 · 联动 Windows 11 原生标题栏）
+
+![DeskCloak 深色控制台界面](docs/preview-dark.png)
+
+### 录屏端实际采集效果（1080p 干净假桌面 · 真原生 Windows 图标）
+
+![DeskCloak 录屏端实际输出的 1080p 假桌面效果](docs/fake-desktop-output.png)
 
 ---
 

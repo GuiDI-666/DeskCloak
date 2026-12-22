@@ -66,7 +66,7 @@ impl ThemePalette {
             bg_segment_track: Color32::from_rgb(232, 235, 241),  // #E8EBF1 分段底槽
             bg_segment_selected: Color32::from_rgb(255, 255, 255), // #FFFFFF 选中滑块
             row_hover_tint: Color32::from_rgb(238, 241, 246),
-            dot_grid_color: Color32::from_rgba_premultiplied(15, 23, 42, 34),
+            dot_grid_color: Color32::from_rgb(206, 212, 222),
             monitor_bezel_fill: Color32::from_rgb(28, 32, 40),
 
             border_subtle: Color32::from_rgb(223, 227, 235),     // #DFE3EB 柔和分割线
@@ -77,7 +77,7 @@ impl ThemePalette {
             text_muted: Color32::from_rgb(100, 110, 126),        // #646E7E 辅助文字
 
             accent: Color32::from_rgb(37, 99, 235),              // #2563EB 沉稳强调蓝
-            accent_soft: Color32::from_rgba_premultiplied(37, 99, 235, 36),
+            accent_soft: Color32::from_rgba_premultiplied(7, 19, 44, 48),
             positive: Color32::from_rgb(22, 163, 74),            // #16A34A 高对比信号绿
             danger: Color32::from_rgb(220, 38, 38),              // #DC2626 清晰警示红
             primary_btn_bg: Color32::from_rgb(24, 27, 34),       // 炭黑主按钮
@@ -106,7 +106,7 @@ impl ThemePalette {
             bg_segment_track: Color32::from_rgb(14, 14, 17),
             bg_segment_selected: Color32::from_rgb(39, 39, 45),
             row_hover_tint: Color32::from_rgb(32, 32, 37),
-            dot_grid_color: Color32::from_rgba_premultiplied(255, 255, 255, 18),
+            dot_grid_color: Color32::from_rgb(32, 33, 40),
             monitor_bezel_fill: Color32::from_rgb(26, 26, 30),
 
             border_subtle: Color32::from_rgb(40, 40, 46),
@@ -117,7 +117,7 @@ impl ThemePalette {
             text_muted: Color32::from_rgb(138, 138, 150),        // 提亮辅助字避免发灰
 
             accent: Color32::from_rgb(59, 130, 246),
-            accent_soft: Color32::from_rgba_premultiplied(24, 52, 98, 95),
+            accent_soft: Color32::from_rgba_premultiplied(20, 43, 82, 85),
             positive: Color32::from_rgb(76, 195, 138),
             danger: Color32::from_rgb(239, 83, 80),
             primary_btn_bg: Color32::from_rgb(240, 240, 244),
