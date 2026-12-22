@@ -353,6 +353,148 @@ pub struct DesktopItem {
     pub kind: ItemKind,
 }
 
+/// Windows 原生桌面图标网格（默认按本机 SysListView32 实测间距，从左上角按列纵向排列）
+#[derive(Debug, Clone, Copy)]
+pub struct DesktopIconGrid {
+    pub origin_x: f32,
+    pub origin_y: f32,
+    pub cell_w: f32,
+    pub cell_h: f32,
+    pub cols: usize,
+    pub rows: usize,
+}
+
+impl DesktopIconGrid {
+    pub fn from_monitor(
+        mon_w: i32,
+        mon_h: i32,
+        work_left: i32,
+        work_top: i32,
+        work_w: i32,
+        work_h: i32,
+        mon_left: i32,
+        mon_top: i32,
+        grid_px: (i32, i32),
+    ) -> Self {
+        let mw = mon_w.max(640) as f32;
+        let mh = mon_h.max(480) as f32;
+        let gx = grid_px.0.clamp(56, 180) as f32;
+        let gy = grid_px.1.clamp(72, 200) as f32;
+
+        let pad_x = ((work_left - mon_left).max(0) as f32 + 4.0) / mw;
+        let pad_y = ((work_top - mon_top).max(0) as f32 + 4.0) / mh;
+        let usable_w = (work_w.max(320) as f32 - 8.0).max(gx);
+        let usable_h = (work_h.max(240) as f32 - 8.0).max(gy);
+
+        let cols = (usable_w / gx).floor().max(1.0) as usize;
+        let rows = (usable_h / gy).floor().max(1.0) as usize;
+
+        Self {
+            origin_x: pad_x,
+            origin_y: pad_y,
+            cell_w: gx / mw,
+            cell_h: gy / mh,
+            cols,
+            rows,
+        }
+    }
+
+    pub fn slot_to_norm(&self, col: usize, row: usize) -> (f32, f32) {
+        let c = col.min(self.cols.saturating_sub(1));
+        let r = row.min(self.rows.saturating_sub(1));
+        (
+            self.origin_x + c as f32 * self.cell_w,
+            self.origin_y + r as f32 * self.cell_h,
+        )
+    }
+
+    /// 将任意归一化左上角坐标吸附到最近的原生桌面单元格 (col, row)
+    pub fn norm_to_slot(&self, x: f32, y: f32) -> (usize, usize) {
+        let c = ((x - self.origin_x) / self.cell_w)
+            .round()
+            .clamp(0.0, self.cols.saturating_sub(1) as f32) as usize;
+        let r = ((y - self.origin_y) / self.cell_h)
+            .round()
+            .clamp(0.0, self.rows.saturating_sub(1) as f32) as usize;
+        (c, r)
+    }
+
+    /// 统计当前方案中已被其他假图标占据的格位集合
+    pub fn occupied_slots(&self, items: &[DesktopItem], exclude_id: Option<u64>) -> Vec<(usize, usize)> {
+        items
+            .iter()
+            .filter(|it| {
+                Some(it.id) != exclude_id && matches!(it.kind, ItemKind::FakeIcon { .. })
+            })
+            .map(|it| self.norm_to_slot(it.x, it.y))
+            .collect()
+    }
+
+    /// 按 Windows 原生桌面顺序（从第 0 列第 0 行往下排，满一列自动换右侧下一列）寻找首个空闲格位
+    pub fn first_free_slot(&self, items: &[DesktopItem]) -> (usize, usize) {
+        let occ = self.occupied_slots(items, None);
+        for col in 0..self.cols {
+            for row in 0..self.rows {
+                if !occ.contains(&(col, row)) {
+                    return (col, row);
+                }
+            }
+        }
+        (0, 0)
+    }
+
+    /// 寻找距离指定目标格位最近的空闲格位（避免拖拽/拖放重叠）
+    pub fn nearest_free_slot(
+        &self,
+        items: &[DesktopItem],
+        target: (usize, usize),
+        exclude_id: Option<u64>,
+    ) -> (usize, usize) {
+        let occ = self.occupied_slots(items, exclude_id);
+        if !occ.contains(&target) {
+            return target;
+        }
+        let mut best = target;
+        let mut best_dist = usize::MAX;
+        for col in 0..self.cols {
+            for row in 0..self.rows {
+                if occ.contains(&(col, row)) {
+                    continue;
+                }
+                let dc = col.abs_diff(target.0);
+                let dr = row.abs_diff(target.1);
+                let d = dc * dc + dr * dr;
+                if d < best_dist {
+                    best_dist = d;
+                    best = (col, row);
+                }
+            }
+        }
+        best
+    }
+
+    /// 一键按 Windows 原生纵向列序整齐排列当前方案内的所有假桌面图标
+    pub fn auto_arrange_icons(&self, items: &mut [DesktopItem]) {
+        let mut col = 0usize;
+        let mut row = 0usize;
+        for it in items.iter_mut() {
+            if !matches!(it.kind, ItemKind::FakeIcon { .. }) || it.locked {
+                continue;
+            }
+            let (nx, ny) = self.slot_to_norm(col, row);
+            it.x = nx;
+            it.y = ny;
+            it.w = self.cell_w;
+            it.h = self.cell_h;
+            row += 1;
+            if row >= self.rows {
+                row = 0;
+                col = (col + 1).min(self.cols.saturating_sub(1));
+            }
+        }
+    }
+}
+
 /// 一套完整的假桌面场景预设
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScenePreset {
@@ -545,10 +687,10 @@ pub fn default_presets() -> Vec<ScenePreset> {
             items: vec![
                 DesktopItem {
                     id: 1,
-                    x: 0.014,
-                    y: 0.022,
-                    w: 0.048,
-                    h: 0.095,
+                    x: 4.0 / 1920.0,
+                    y: 4.0 / 1080.0,
+                    w: 76.0 / 1920.0,
+                    h: 100.0 / 1080.0,
                     opacity: 1.0,
                     visible: true,
                     locked: false,
@@ -562,10 +704,10 @@ pub fn default_presets() -> Vec<ScenePreset> {
                 },
                 DesktopItem {
                     id: 2,
-                    x: 0.014,
-                    y: 0.132,
-                    w: 0.048,
-                    h: 0.095,
+                    x: 4.0 / 1920.0,
+                    y: 104.0 / 1080.0,
+                    w: 76.0 / 1920.0,
+                    h: 100.0 / 1080.0,
                     opacity: 1.0,
                     visible: true,
                     locked: false,
@@ -579,10 +721,10 @@ pub fn default_presets() -> Vec<ScenePreset> {
                 },
                 DesktopItem {
                     id: 3,
-                    x: 0.014,
-                    y: 0.242,
-                    w: 0.048,
-                    h: 0.095,
+                    x: 4.0 / 1920.0,
+                    y: 204.0 / 1080.0,
+                    w: 76.0 / 1920.0,
+                    h: 100.0 / 1080.0,
                     opacity: 1.0,
                     visible: true,
                     locked: false,
@@ -856,6 +998,46 @@ mod tests {
         cfg.set_monitor_enabled(r"\\.\DISPLAY1", true);
         assert!(cfg.is_monitor_enabled(r"\\.\DISPLAY1"));
         assert!(!cfg.is_monitor_enabled(r"\\.\DISPLAY2"));
+    }
+
+    #[test]
+    fn test_desktop_icon_grid_vertical_ordering_and_collision() {
+        let grid = DesktopIconGrid::from_monitor(1920, 1080, 0, 0, 1920, 1032, 0, 0, (76, 100));
+        assert_eq!(grid.rows, 10);
+        assert_eq!(grid.cols, 25);
+
+        let mut items = Vec::new();
+        // 连续放置 12 个图标，前 10 个纵向排满第 0 列，第 11、12 个自动换到第 1 列第 0、1 行！
+        for i in 0..12u64 {
+            let (col, row) = grid.first_free_slot(&items);
+            if i < 10 {
+                assert_eq!((col, row), (0, i as usize));
+            } else {
+                assert_eq!((col, row), (1, (i - 10) as usize));
+            }
+            let (x, y) = grid.slot_to_norm(col, row);
+            items.push(DesktopItem {
+                id: i + 1,
+                x,
+                y,
+                w: grid.cell_w,
+                h: grid.cell_h,
+                opacity: 1.0,
+                visible: true,
+                locked: false,
+                kind: ItemKind::FakeIcon {
+                    label: format!("图标{i}"),
+                    icon: IconSource::Builtin {
+                        icon: BuiltinIcon::Folder,
+                    },
+                    text_color: [255, 255, 255],
+                },
+            });
+        }
+
+        // 碰撞避让测试：目标格 (0,0) 已被占，必须返回相邻空位而非 (0,0)
+        let alt = grid.nearest_free_slot(&items, (0, 0), None);
+        assert_ne!(alt, (0, 0));
     }
 
     #[test]

@@ -395,9 +395,10 @@ impl DesktopRenderer {
                 icon,
                 text_color,
             } => {
-                let icon_size = (w * 0.58).min(h * 0.54).clamp(24.0, 128.0);
+                // 严格对齐 Windows 11 原生中等图标比例：1080p 下 48×48 居中图标 + 底部两行柔和投影标签
+                let icon_size = (48.0 * scale).min(w * 0.72).min(h * 0.56).clamp(24.0, 128.0);
                 let icon_x = x + (w - icon_size) * 0.5;
-                let icon_y = y + 4.0 * scale;
+                let icon_y = y + 6.0 * scale;
 
                 let icon_pm: Option<Arc<Pixmap>> = match icon {
                     IconSource::Builtin { icon } => {
@@ -412,16 +413,16 @@ impl DesktopRenderer {
                     draw_pixmap_in_rect(canvas, &pm, icon_x, icon_y, icon_size, icon_size, op, 0.0);
                 }
 
-                // Windows 桌面风格居中文字 + 清晰投影
-                let font_px = (14.0 * scale).clamp(11.0, 28.0);
-                let text_y = icon_y + icon_size + 5.0 * scale;
-                let max_text_h = (y + h - text_y).max(font_px * 1.4);
+                // Windows 11 桌面风格 12px 居中换行标签（最多 2 行）+ 原生双层黑投影
+                let font_px = (12.0 * scale).clamp(7.5, 26.0);
+                let text_y = icon_y + icon_size + 4.0 * scale;
+                let max_text_h = (y + h - text_y).max(font_px * 2.5);
                 self.draw_text_wrapped(
                     canvas,
                     label,
-                    x + 2.0 * scale,
+                    x + 1.0 * scale,
                     text_y,
-                    (w - 4.0 * scale).max(20.0),
+                    (w - 2.0 * scale).max(20.0),
                     max_text_h,
                     font_px,
                     [text_color[0], text_color[1], text_color[2], (255.0 * op) as u8],

@@ -1,13 +1,20 @@
 use crate::model::BuiltinIcon;
-use std::path::Path;
-use std::ptr::null_mut;
-use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
+use std::ffi::c_void;
+use std::path::{Path, PathBuf};
+use std::ptr::{null, null_mut};
+use tiny_skia::{
+    Color, FillRule, Paint, PathBuilder, Pixmap, PremultipliedColorU8, Rect, Stroke, Transform,
+};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
 };
+use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows_sys::Win32::UI::Shell::{
-    SHGetFileInfoW, SHFILEINFOW, SHGFI_DISPLAYNAME, SHGFI_ICON, SHGFI_LARGEICON,
+    SHGetFileInfoW, SHGetStockIconInfo, SHFILEINFOW, SHGFI_DISPLAYNAME, SHGFI_ICON,
+    SHGFI_LARGEICON, SHGFI_SYSICONINDEX, SHGSI_ICON, SHGSI_LARGEICON, SHGSI_SYSICONINDEX,
+    SHSTOCKICONINFO, SIID_APPLICATION, SIID_DESKTOPPC, SIID_DOCASSOC, SIID_DOCNOASSOC,
+    SIID_FOLDER, SIID_RECYCLER, SIID_VIDEOFILES, SIID_WORLD,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateIconIndirect, DestroyIcon, GetIconInfo, HICON, ICONINFO,
@@ -17,9 +24,165 @@ pub fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// 从任意本地文件（.exe / .lnk / .ico / 文件夹 / 图片）提取显示名与高清 RGBA 像素（非预乘）
-pub fn extract_file_icon_rgba(path: &str) -> Option<(u32, u32, Vec<u8>, String)> {
-    // 若本身就是常见图片文件，优先直接按高清图片解码（比 Shell 32x32 图标更清晰）
+// =========================================================================
+// 原生 Win32 文件选择框（OFN_NODEREFERENCELINKS）：选 .lnk 绝不解引用为目标 .exe！
+// =========================================================================
+
+#[repr(C)]
+struct OpenFileNameW {
+    l_struct_size: u32,
+    hwnd_owner: *mut c_void,
+    h_instance: *mut c_void,
+    lpstr_filter: *const u16,
+    lpstr_custom_filter: *mut u16,
+    n_max_cust_filter: u32,
+    n_filter_index: u32,
+    lpstr_file: *mut u16,
+    n_max_file: u32,
+    lpstr_file_title: *mut u16,
+    n_max_file_title: u32,
+    lpstr_initial_dir: *const u16,
+    lpstr_title: *const u16,
+    flags: u32,
+    n_file_offset: u16,
+    n_file_extension: u16,
+    lpstr_def_ext: *const u16,
+    l_cust_data: isize,
+    lpfn_hook: *const c_void,
+    lp_template_name: *const u16,
+    pv_reserved: *mut c_void,
+    dw_reserved: u32,
+    flags_ex: u32,
+}
+
+#[link(name = "comdlg32")]
+extern "system" {
+    fn GetOpenFileNameW(lpofn: *mut OpenFileNameW) -> i32;
+}
+
+/// 打开原生 Win32 文件选择器，关闭快捷方式自动解引用（OFN_NODEREFERENCELINKS），
+/// 默认直接打开用户真实桌面目录，选 .lnk 返回 .lnk 本身路径从而 100% 保留桌面实际名称和图标！
+pub fn pick_shortcut_or_program_file(owner_hwnd: isize) -> Option<PathBuf> {
+    const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
+    const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+    const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+    const OFN_NODEREFERENCELINKS: u32 = 0x0010_0000;
+
+    // Filter 格式：以 \0 分隔，双 \0 结尾
+    let filter: Vec<u16> = "快捷方式与程序 (*.lnk;*.exe;*.url;*.ico;*.png)\0*.lnk;*.exe;*.url;*.ico;*.png;*.jpg;*.webp\0所有文件 (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title = to_wide_null("选择桌面快捷方式 (.lnk)、程序或图标（不会替换快捷方式原名）");
+    let init_dir_wide = dirs::desktop_dir()
+        .map(|d| to_wide_null(&d.to_string_lossy()))
+        .unwrap_or_default();
+
+    let mut file_buf = vec![0u16; 4096];
+    let mut ofn = OpenFileNameW {
+        l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+        hwnd_owner: owner_hwnd as *mut c_void,
+        h_instance: null_mut(),
+        lpstr_filter: filter.as_ptr(),
+        lpstr_custom_filter: null_mut(),
+        n_max_cust_filter: 0,
+        n_filter_index: 1,
+        lpstr_file: file_buf.as_mut_ptr(),
+        n_max_file: file_buf.len() as u32,
+        lpstr_file_title: null_mut(),
+        n_max_file_title: 0,
+        lpstr_initial_dir: if init_dir_wide.is_empty() {
+            null()
+        } else {
+            init_dir_wide.as_ptr()
+        },
+        lpstr_title: title.as_ptr(),
+        flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_NODEREFERENCELINKS,
+        n_file_offset: 0,
+        n_file_extension: 0,
+        lpstr_def_ext: null(),
+        l_cust_data: 0,
+        lpfn_hook: null(),
+        lp_template_name: null(),
+        pv_reserved: null_mut(),
+        dw_reserved: 0,
+        flags_ex: 0,
+    };
+
+    unsafe {
+        if GetOpenFileNameW(&mut ofn) != 0 {
+            let end = file_buf
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(file_buf.len());
+            if end > 0 {
+                let s = String::from_utf16_lossy(&file_buf[..end]);
+                return Some(PathBuf::from(s));
+            }
+        }
+    }
+    None
+}
+
+// =========================================================================
+// SHGetImageList (48×48 SHIL_EXTRALARGE) 高清原生系统图标提取
+// =========================================================================
+
+#[repr(C)]
+struct Guid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+// IID_IImageList = {46EB5926-582E-4017-9FDF-E8998DAA0950}
+const IID_IIMAGELIST: Guid = Guid {
+    data1: 0x46EB5926,
+    data2: 0x582E,
+    data3: 0x4017,
+    data4: [0x9F, 0xDF, 0xE8, 0x99, 0x8D, 0xAA, 0x09, 0x50],
+};
+
+#[link(name = "shell32")]
+extern "system" {
+    fn SHGetImageList(i_image_list: i32, riid: *const Guid, ppv_obj: *mut *mut c_void) -> i32;
+}
+
+/// 通过系统 IImageList (SHIL_EXTRALARGE = 48x48) 按 sys_icon_index 提取真·Windows 11 高清 HICON
+unsafe fn get_extralarge_hicon_by_index(sys_index: i32) -> HICON {
+    if sys_index < 0 {
+        return null_mut();
+    }
+    let _ = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+    // SHIL_EXTRALARGE = 2 (48x48，与 Windows 桌面中等图标像素级 1:1 匹配)
+    let mut obj: *mut c_void = null_mut();
+    let hr = SHGetImageList(2, &IID_IIMAGELIST, &mut obj);
+    if hr != 0 || obj.is_null() {
+        return null_mut();
+    }
+
+    // IImageList COM vtable:
+    // 0: QueryInterface, 1: AddRef, 2: Release, ..., 10: GetIcon(this, i, flags, *mut HICON)
+    let vtbl = *(obj as *const *const usize);
+    let get_icon: extern "system" fn(*mut c_void, i32, u32, *mut HICON) -> i32 =
+        std::mem::transmute(*vtbl.add(10));
+    let release: extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*vtbl.add(2));
+
+    let mut hicon: HICON = null_mut();
+    // ILD_TRANSPARENT = 0x0000_0001
+    let hr_ic = get_icon(obj, sys_index, 0x0000_0001, &mut hicon);
+    release(obj);
+    if hr_ic == 0 {
+        hicon
+    } else {
+        null_mut()
+    }
+}
+
+/// 严格按 Windows 桌面实际展示规则解析名称：
+/// - .lnk / .url 快捷方式：取 Shell 显示名（含 desktop.ini 本地化名），剥离 .lnk/.url 后缀，绝不变成目标 exe 名！
+/// - 文件夹 / 普通文件：取 Shell 显示名（含系统中文别名），.exe 自动去扩展名更贴近桌面快捷方式习惯
+pub fn resolve_desktop_display_name(path: &str, shell_display_name: Option<&str>) -> String {
     let p = Path::new(path);
     let ext = p
         .extension()
@@ -27,53 +190,193 @@ pub fn extract_file_icon_rgba(path: &str) -> Option<(u32, u32, Vec<u8>, String)>
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
 
-    let fallback_name = p
+    let stem = p
         .file_stem()
         .or_else(|| p.file_name())
         .and_then(|s| s.to_str())
         .unwrap_or("文件")
+        .trim()
         .to_string();
+
+    let raw = shell_display_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| stem.clone());
+
+    if ext == "lnk" || ext == "url" {
+        // 如果 Windows 设置了“显示已知文件扩展名”，shell_display_name 末尾可能带 .lnk/.url，需剥离
+        let stripped = strip_ext_case_insensitive(&raw, &format!(".{ext}"));
+        if stripped.is_empty() {
+            stem
+        } else {
+            stripped
+        }
+    } else if ext == "exe" {
+        let stripped = strip_ext_case_insensitive(&raw, ".exe");
+        if stripped.is_empty() {
+            stem
+        } else {
+            stripped
+        }
+    } else {
+        raw
+    }
+}
+
+fn strip_ext_case_insensitive(s: &str, suffix: &str) -> String {
+    let sl = s.to_ascii_lowercase();
+    let sufl = suffix.to_ascii_lowercase();
+    if sl.ends_with(&sufl) && s.len() > suffix.len() {
+        s[..s.len() - suffix.len()].trim().to_string()
+    } else {
+        s.trim().to_string()
+    }
+}
+
+/// 从任意本地文件（.lnk / .exe / .ico / 文件夹 / 图片）提取与 Windows 桌面一致的显示名与高清 48×48 RGBA 图标
+pub fn extract_file_icon_rgba(path: &str) -> Option<(u32, u32, Vec<u8>, String)> {
+    let p = Path::new(path);
+    let ext = p
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
 
     if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "bmp" | "webp" | "ico") {
         if let Ok(img) = crate::renderer::decode_image_by_magic(path) {
             let rgba = img.to_rgba8();
             let (w, h) = rgba.dimensions();
-            return Some((w, h, rgba.into_raw(), fallback_name));
+            let name = resolve_desktop_display_name(path, None);
+            return Some((w, h, rgba.into_raw(), name));
         }
     }
 
     unsafe {
+        let _ = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
         let wide = to_wide_null(path);
+
+        // 1. 取系统 ImageList 索引 + Windows 桌面真实显示名称
+        let mut shfi_idx: SHFILEINFOW = std::mem::zeroed();
+        let res_idx = SHGetFileInfoW(
+            wide.as_ptr(),
+            0,
+            &mut shfi_idx,
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_SYSICONINDEX | SHGFI_DISPLAYNAME,
+        );
+
+        let shell_name = if res_idx != 0 {
+            let end = shfi_idx
+                .szDisplayName
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(shfi_idx.szDisplayName.len());
+            let s = String::from_utf16_lossy(&shfi_idx.szDisplayName[..end]);
+            if s.trim().is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        } else {
+            None
+        };
+        let display_name = resolve_desktop_display_name(path, shell_name.as_deref());
+
+        // 优先从 SHIL_EXTRALARGE (48×48) 取超清桌面图标
+        if res_idx != 0 {
+            let hicon_xl = get_extralarge_hicon_by_index(shfi_idx.iIcon);
+            if !hicon_xl.is_null() {
+                let converted = hicon_to_rgba(hicon_xl);
+                DestroyIcon(hicon_xl);
+                if let Some((w, h, rgba)) = converted {
+                    return Some((w, h, rgba, display_name));
+                }
+            }
+        }
+
+        // 回退标准 SHGFI_ICON | SHGFI_LARGEICON (32×32)
         let mut shfi: SHFILEINFOW = std::mem::zeroed();
         let res = SHGetFileInfoW(
             wide.as_ptr(),
             0,
             &mut shfi,
             std::mem::size_of::<SHFILEINFOW>() as u32,
-            SHGFI_ICON | SHGFI_LARGEICON | SHGFI_DISPLAYNAME,
+            SHGFI_ICON | SHGFI_LARGEICON,
         );
         if res == 0 || shfi.hIcon.is_null() {
             return None;
         }
-
-        let display_name = {
-            let end = shfi
-                .szDisplayName
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(shfi.szDisplayName.len());
-            let s = String::from_utf16_lossy(&shfi.szDisplayName[..end]);
-            if s.trim().is_empty() {
-                fallback_name
-            } else {
-                s
-            }
-        };
-
-        let result = hicon_to_rgba(shfi.hIcon).map(|(w, h, data)| (w, h, data, display_name));
+        let converted = hicon_to_rgba(shfi.hIcon);
         DestroyIcon(shfi.hIcon);
-        result
+        converted.map(|(w, h, rgba)| (w, h, rgba, display_name))
     }
+}
+
+/// 直接提取 Windows 11 系统原生高清内置图标（与真实桌面的此电脑/回收站/文件夹等 100% 一致！）
+fn extract_native_windows_builtin_rgba(icon: BuiltinIcon) -> Option<(u32, u32, Vec<u8>)> {
+    // 对浏览器、记事本、终端优先尝试提取系统真实程序图标，使视觉 100% 原生
+    let exe_candidates: &[&str] = match icon {
+        BuiltinIcon::Browser => &[
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        ],
+        BuiltinIcon::Notes => &[r"C:\Windows\System32\notepad.exe"],
+        BuiltinIcon::Code => &[
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            r"C:\Windows\System32\cmd.exe",
+        ],
+        _ => &[],
+    };
+    for candidate in exe_candidates {
+        if Path::new(candidate).exists() {
+            if let Some((w, h, rgba, _)) = extract_file_icon_rgba(candidate) {
+                return Some((w, h, rgba));
+            }
+        }
+    }
+
+    let siid = match icon {
+        BuiltinIcon::ThisPc => SIID_DESKTOPPC,
+        BuiltinIcon::RecycleBin => SIID_RECYCLER,
+        BuiltinIcon::Folder => SIID_FOLDER,
+        BuiltinIcon::Document => SIID_DOCASSOC,
+        BuiltinIcon::Code => SIID_APPLICATION,
+        BuiltinIcon::Browser => SIID_WORLD,
+        BuiltinIcon::Notes => SIID_DOCNOASSOC,
+        BuiltinIcon::Media => SIID_VIDEOFILES,
+    };
+
+    unsafe {
+        let _ = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+        let mut info: SHSTOCKICONINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<SHSTOCKICONINFO>() as u32;
+
+        // 优先通过 SHGSI_SYSICONINDEX + SHIL_EXTRALARGE 拿 48×48 超清原生 Windows 11 图标
+        if SHGetStockIconInfo(siid, SHGSI_SYSICONINDEX, &mut info) == 0 {
+            let hicon_xl = get_extralarge_hicon_by_index(info.iSysImageIndex);
+            if !hicon_xl.is_null() {
+                let res = hicon_to_rgba(hicon_xl);
+                DestroyIcon(hicon_xl);
+                if res.is_some() {
+                    return res;
+                }
+            }
+        }
+
+        // 回退标准 SHGSI_ICON | SHGSI_LARGEICON
+        let mut info2: SHSTOCKICONINFO = std::mem::zeroed();
+        info2.cbSize = std::mem::size_of::<SHSTOCKICONINFO>() as u32;
+        if SHGetStockIconInfo(siid, SHGSI_ICON | SHGSI_LARGEICON, &mut info2) == 0
+            && !info2.hIcon.is_null()
+        {
+            let res = hicon_to_rgba(info2.hIcon);
+            DestroyIcon(info2.hIcon);
+            return res;
+        }
+    }
+    None
 }
 
 unsafe fn hicon_to_rgba(hicon: HICON) -> Option<(u32, u32, Vec<u8>)> {
@@ -102,7 +405,7 @@ unsafe fn hicon_to_rgba(hicon: HICON) -> Option<(u32, u32, Vec<u8>)> {
             bmi.bmiHeader = BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
                 biWidth: w as i32,
-                biHeight: -(h as i32), // top-down
+                biHeight: -(h as i32),
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB,
@@ -126,7 +429,6 @@ unsafe fn hicon_to_rgba(hicon: HICON) -> Option<(u32, u32, Vec<u8>)> {
             if rows == 0 {
                 None
             } else {
-                // 检查是否全 0 alpha（旧式非 32bpp 图标需要用 mask 补 alpha）
                 let has_alpha = bgra.chunks_exact(4).any(|px| px[3] != 0);
                 let mut mask_bits = Vec::new();
                 if !has_alpha && !hbm_mask.is_null() {
@@ -181,8 +483,35 @@ unsafe fn hicon_to_rgba(hicon: HICON) -> Option<(u32, u32, Vec<u8>)> {
     res
 }
 
-/// 绘制高精度矢量内置假桌面图标（输出预乘 RGBA Pixmap，size x size）
+fn rgba_to_premul_pixmap(w: u32, h: u32, rgba: &[u8]) -> Option<Pixmap> {
+    let mut pm = Pixmap::new(w, h)?;
+    let pixels = pm.pixels_mut();
+    for (i, chunk) in rgba.chunks_exact(4).enumerate() {
+        if i >= pixels.len() {
+            break;
+        }
+        let a = chunk[3] as u32;
+        let r = ((chunk[0] as u32 * a + 127) / 255) as u8;
+        let g = ((chunk[1] as u32 * a + 127) / 255) as u8;
+        let b = ((chunk[2] as u32 * a + 127) / 255) as u8;
+        if let Some(c) = PremultipliedColorU8::from_rgba(r, g, b, chunk[3]) {
+            pixels[i] = c;
+        }
+    }
+    Some(pm)
+}
+
+/// 获取内置预置假桌面图标：优先 100% 原生 Windows 11 系统高清图标，不可用时回退自绘矢量图标
 pub fn render_builtin_icon(icon: BuiltinIcon, size: u32) -> Pixmap {
+    if let Some((w, h, rgba)) = extract_native_windows_builtin_rgba(icon) {
+        if let Some(pm) = rgba_to_premul_pixmap(w, h, &rgba) {
+            return pm;
+        }
+    }
+    render_fallback_vector_icon(icon, size)
+}
+
+fn render_fallback_vector_icon(icon: BuiltinIcon, size: u32) -> Pixmap {
     let sz = size.clamp(24, 256);
     let mut pm = Pixmap::new(sz, sz).unwrap();
     let s = sz as f32 / 64.0;
@@ -210,128 +539,38 @@ pub fn render_builtin_icon(icon: BuiltinIcon, size: u32) -> Pixmap {
 
     match icon {
         BuiltinIcon::ThisPc => {
-            // 底座与支架
             fill_rr(&mut pm, 26.0, 46.0, 12.0, 7.0, 1.5, Color::from_rgba8(148, 163, 184, 255));
             fill_rr(&mut pm, 18.0, 52.0, 28.0, 4.5, 2.2, Color::from_rgba8(203, 213, 225, 255));
-            // 外框阴影
-            fill_rr(&mut pm, 7.0, 10.0, 50.0, 38.0, 5.0, Color::from_rgba8(15, 23, 42, 130));
-            // 显示器边框
             fill_rr(&mut pm, 6.0, 8.0, 52.0, 38.0, 5.0, Color::from_rgba8(226, 232, 240, 255));
-            // 蓝色屏幕画面
             fill_rr(&mut pm, 9.5, 11.5, 45.0, 31.0, 2.5, Color::from_rgba8(37, 99, 235, 255));
-            // 屏幕光带装饰
-            fill_rr(&mut pm, 13.0, 15.0, 26.0, 14.0, 3.0, Color::from_rgba8(96, 165, 250, 160));
-            fill_rr(&mut pm, 28.0, 24.0, 22.0, 14.0, 3.0, Color::from_rgba8(56, 189, 248, 140));
-            stroke_rr(&mut pm, 6.0, 8.0, 52.0, 38.0, 5.0, Color::from_rgba8(148, 163, 184, 200), 1.2);
         }
         BuiltinIcon::RecycleBin => {
-            // 桶身
-            let mut pb = PathBuilder::new();
-            pb.move_to(14.0, 16.0);
-            pb.line_to(50.0, 16.0);
-            pb.line_to(45.0, 55.0);
-            pb.line_to(19.0, 55.0);
-            pb.close();
-            if let Some(path) = pb.finish() {
-                let mut p = Paint::default();
-                p.set_color(Color::from_rgba8(203, 213, 225, 215));
-                p.anti_alias = true;
-                pm.fill_path(&path, &p, FillRule::Winding, tf, None);
-                let mut sp = Paint::default();
-                sp.set_color(Color::from_rgba8(241, 245, 249, 240));
-                sp.anti_alias = true;
-                let mut st = Stroke::default();
-                st.width = 1.8;
-                pm.stroke_path(&path, &sp, &st, tf, None);
-            }
-            // 顶部桶口
+            fill_rr(&mut pm, 14.0, 16.0, 36.0, 39.0, 4.0, Color::from_rgba8(203, 213, 225, 220));
             fill_rr(&mut pm, 11.0, 11.0, 42.0, 6.5, 3.2, Color::from_rgba8(226, 232, 240, 250));
-            // 竖向纹理
-            for x in [23.0, 31.0, 39.0] {
-                fill_rr(&mut pm, x, 22.0, 2.4, 26.0, 1.2, Color::from_rgba8(100, 116, 139, 150));
-            }
-            // 绿色环保标点
-            fill_rr(&mut pm, 25.0, 30.0, 14.0, 12.0, 6.0, Color::from_rgba8(16, 185, 129, 210));
-            fill_rr(&mut pm, 28.5, 33.0, 7.0, 6.0, 3.0, Color::from_rgba8(226, 232, 240, 230));
         }
         BuiltinIcon::Folder => {
-            // 后页签
             fill_rr(&mut pm, 6.0, 11.0, 24.0, 14.0, 4.0, Color::from_rgba8(217, 158, 36, 255));
-            fill_rr(&mut pm, 6.0, 16.0, 52.0, 38.0, 5.0, Color::from_rgba8(217, 158, 36, 255));
-            // 纸张夹层
-            fill_rr(&mut pm, 11.0, 18.0, 42.0, 8.0, 2.0, Color::from_rgba8(248, 250, 252, 220));
-            // 前页主体
-            fill_rr(&mut pm, 6.0, 21.5, 52.0, 33.5, 5.0, Color::from_rgba8(250, 204, 72, 255));
-            // 顶部高光条
-            fill_rr(&mut pm, 8.0, 22.5, 48.0, 3.5, 1.5, Color::from_rgba8(254, 240, 138, 180));
+            fill_rr(&mut pm, 6.0, 18.0, 52.0, 36.0, 5.0, Color::from_rgba8(250, 204, 72, 255));
         }
         BuiltinIcon::Document => {
-            // 白纸主体
             fill_rr(&mut pm, 12.0, 7.0, 40.0, 50.0, 4.5, Color::from_rgba8(248, 250, 252, 255));
             stroke_rr(&mut pm, 12.0, 7.0, 40.0, 50.0, 4.5, Color::from_rgba8(148, 163, 184, 210), 1.4);
-            // 顶部蓝色标题带
-            fill_rr(&mut pm, 18.0, 15.0, 22.0, 5.0, 2.0, Color::from_rgba8(59, 130, 246, 255));
-            // 文字横线
-            for (y, w) in [(26.0, 28.0), (33.5, 28.0), (41.0, 22.0), (48.5, 16.0)] {
-                fill_rr(&mut pm, 18.0, y, w, 3.2, 1.5, Color::from_rgba8(148, 163, 184, 220));
-            }
         }
         BuiltinIcon::Code => {
             fill_rr(&mut pm, 7.0, 9.0, 50.0, 46.0, 9.0, Color::from_rgba8(24, 30, 44, 255));
             stroke_rr(&mut pm, 7.0, 9.0, 50.0, 46.0, 9.0, Color::from_rgba8(59, 130, 246, 220), 2.0);
-            // 顶栏三点
-            fill_rr(&mut pm, 13.0, 14.5, 4.0, 4.0, 2.0, Color::from_rgba8(248, 113, 113, 255));
-            fill_rr(&mut pm, 20.0, 14.5, 4.0, 4.0, 2.0, Color::from_rgba8(251, 191, 36, 255));
-            fill_rr(&mut pm, 27.0, 14.5, 4.0, 4.0, 2.0, Color::from_rgba8(52, 211, 153, 255));
-            // 代码符号 < / >
-            let mut pb = PathBuilder::new();
-            pb.move_to(24.0, 28.0);
-            pb.line_to(16.0, 36.0);
-            pb.line_to(24.0, 44.0);
-            pb.move_to(40.0, 28.0);
-            pb.line_to(48.0, 36.0);
-            pb.line_to(40.0, 44.0);
-            pb.move_to(35.0, 26.0);
-            pb.line_to(29.0, 46.0);
-            if let Some(path) = pb.finish() {
-                let mut p = Paint::default();
-                p.set_color(Color::from_rgba8(96, 165, 250, 255));
-                p.anti_alias = true;
-                let mut st = Stroke::default();
-                st.width = 3.2;
-                pm.stroke_path(&path, &p, &st, tf, None);
-            }
         }
         BuiltinIcon::Browser => {
             fill_rr(&mut pm, 8.0, 8.0, 48.0, 48.0, 24.0, Color::from_rgba8(37, 99, 235, 255));
-            fill_rr(&mut pm, 15.0, 15.0, 34.0, 34.0, 17.0, Color::from_rgba8(56, 189, 248, 220));
-            fill_rr(&mut pm, 22.0, 22.0, 20.0, 20.0, 10.0, Color::from_rgba8(248, 250, 252, 255));
-            fill_rr(&mut pm, 26.5, 26.5, 11.0, 11.0, 5.5, Color::from_rgba8(37, 99, 235, 255));
+            fill_rr(&mut pm, 16.0, 16.0, 32.0, 32.0, 16.0, Color::from_rgba8(56, 189, 248, 220));
         }
         BuiltinIcon::Notes => {
             fill_rr(&mut pm, 10.0, 8.0, 44.0, 48.0, 7.0, Color::from_rgba8(253, 224, 71, 255));
-            fill_rr(&mut pm, 10.0, 8.0, 44.0, 11.0, 7.0, Color::from_rgba8(234, 179, 8, 255));
-            for (y, w) in [(26.0, 30.0), (34.0, 28.0), (42.0, 20.0)] {
-                fill_rr(&mut pm, 17.0, y, w, 3.2, 1.6, Color::from_rgba8(113, 63, 18, 170));
-            }
         }
         BuiltinIcon::Media => {
             fill_rr(&mut pm, 8.0, 10.0, 48.0, 44.0, 10.0, Color::from_rgba8(30, 41, 59, 255));
-            stroke_rr(&mut pm, 8.0, 10.0, 48.0, 44.0, 10.0, Color::from_rgba8(56, 189, 248, 220), 2.0);
-            let mut pb = PathBuilder::new();
-            pb.move_to(26.0, 21.0);
-            pb.line_to(44.0, 32.0);
-            pb.line_to(26.0, 43.0);
-            pb.close();
-            if let Some(path) = pb.finish() {
-                let mut p = Paint::default();
-                p.set_color(Color::from_rgba8(56, 189, 248, 255));
-                p.anti_alias = true;
-                pm.fill_path(&path, &p, FillRule::Winding, tf, None);
-            }
         }
     }
-
     pm
 }
 
@@ -351,7 +590,6 @@ pub fn create_tray_hicon(active: bool) -> HICON {
         p.anti_alias = true;
         pm.fill_path(&path, &p, FillRule::Winding, tf, None);
     }
-    // 内层“屏幕叠加层”意象图标
     if let Some(path) = rounded_rect_path(7.0, 8.0, 14.0, 11.0, 2.5) {
         let mut p = Paint::default();
         p.set_color(Color::from_rgba8(255, 255, 255, 245));
@@ -403,7 +641,6 @@ pub fn app_window_icon_rgba() -> (Vec<u8>, u32, u32) {
         p.anti_alias = true;
         pm.fill_path(&path, &p, FillRule::Winding, tf, None);
     }
-    // 解预乘回标准 RGBA
     let mut out = vec![0u8; (sz * sz * 4) as usize];
     for (i, px) in pm.pixels().iter().enumerate() {
         let a = px.alpha();
@@ -488,4 +725,44 @@ pub fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_
     pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
     pb.close();
     pb.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_native_windows_builtin_icons_extract_48px() {
+        for icon in [
+            BuiltinIcon::ThisPc,
+            BuiltinIcon::RecycleBin,
+            BuiltinIcon::Folder,
+            BuiltinIcon::Document,
+        ] {
+            let (w, h, rgba) =
+                extract_native_windows_builtin_rgba(icon).expect("native windows icon");
+            assert!(w >= 32 && h >= 32, "icon {:?} too small: {}x{}", icon, w, h);
+            assert!(rgba.chunks_exact(4).any(|px| px[3] > 0), "icon {:?} fully transparent", icon);
+        }
+    }
+
+    #[test]
+    fn test_resolve_lnk_display_name_preserves_desktop_name() {
+        assert_eq!(
+            resolve_desktop_display_name(r"C:\Users\Demo\Desktop\微信.lnk", Some("微信.lnk")),
+            "微信"
+        );
+        assert_eq!(
+            resolve_desktop_display_name(r"C:\Users\Demo\Desktop\剪映专业版.lnk", Some("剪映专业版")),
+            "剪映专业版"
+        );
+        assert_eq!(
+            resolve_desktop_display_name(r"C:\Users\Demo\Desktop\Google Chrome.LNK", None),
+            "Google Chrome"
+        );
+        assert_eq!(
+            resolve_desktop_display_name(r"C:\Tools\OBS.exe", Some("OBS.exe")),
+            "OBS"
+        );
+    }
 }

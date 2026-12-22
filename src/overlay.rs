@@ -32,7 +32,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
     DestroyWindow, DispatchMessageW, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW,
     GetCursorPos, GetMessageW, GetWindow, GetWindowRect, GetWindowThreadProcessId, IsWindow,
-    IsWindowVisible, KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW,
+    IsWindowVisible, KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
     SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
     EVENT_SYSTEM_FOREGROUND, GWLP_USERDATA, GW_HWNDNEXT, GW_HWNDPREV, HICON, HWND_BOTTOM,
@@ -82,12 +82,26 @@ pub struct MonitorInfo {
 }
 
 /// 引擎与前端 UI 共享状态快照
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct EngineStatus {
     pub monitors: Vec<MonitorInfo>,
     pub active_overlay_count: usize,
     pub desktop_detected: bool,
     pub desktop_desc: String,
+    /// 从本机真实桌面 SysListView32 读到的原生图标网格像素间距 (cx, cy)，默认 (76, 100)
+    pub desktop_icon_grid_px: (i32, i32),
+}
+
+impl Default for EngineStatus {
+    fn default() -> Self {
+        Self {
+            monitors: Vec::new(),
+            active_overlay_count: 0,
+            desktop_detected: false,
+            desktop_desc: String::new(),
+            desktop_icon_grid_px: (76, 100),
+        }
+    }
 }
 
 /// 后台托盘向 UI 发出的回调事件
@@ -539,6 +553,8 @@ struct DesktopHandles {
     defview_host: isize,
     /// 承载壁纸的独立 WorkerW（Win10/Win11 拆分层存在时非 0；未拆分时壁纸在 defview_host 内）
     workerw_bg: isize,
+    /// 原生桌面图标网格像素间距 (cx, cy)
+    icon_grid_px: (i32, i32),
     /// 桌面窗口整体虚拟屏幕坐标起点
     desktop_left: i32,
     desktop_top: i32,
@@ -1309,6 +1325,7 @@ impl EngineState {
             st.monitors = self.monitors.clone();
             st.active_overlay_count = self.overlays.len();
             st.desktop_detected = self.desktop.defview_host != 0;
+            st.desktop_icon_grid_px = self.desktop.icon_grid_px;
             st.desktop_desc = if self.desktop.defview_host == 0 {
                 "未检测到 Windows 桌面图标宿主窗口".into()
             } else if self.desktop.workerw_bg != 0 {
@@ -1528,13 +1545,37 @@ unsafe fn find_desktop_handles() -> DesktopHandles {
     }
 
     let mut rc: RECT = std::mem::zeroed();
+    let mut icon_grid_px = (76, 100);
     if !s.defview_host.is_null() {
         GetWindowRect(s.defview_host, &mut rc);
+        let def = FindWindowExW(
+            s.defview_host,
+            null_mut(),
+            to_wide_null("SHELLDLL_DefView").as_ptr(),
+            null(),
+        );
+        if !def.is_null() {
+            let lv = FindWindowExW(
+                def,
+                null_mut(),
+                to_wide_null("SysListView32").as_ptr(),
+                null(),
+            );
+            if !lv.is_null() {
+                let packed = SendMessageW(lv, 0x1033, 0, 0) as usize;
+                let cx = (packed & 0xFFFF) as i32;
+                let cy = ((packed >> 16) & 0xFFFF) as i32;
+                if (48..=220).contains(&cx) && (60..=240).contains(&cy) {
+                    icon_grid_px = (cx, cy);
+                }
+            }
+        }
     }
 
     DesktopHandles {
         defview_host: s.defview_host as isize,
         workerw_bg: s.workerw_bg as isize,
+        icon_grid_px,
         desktop_left: rc.left,
         desktop_top: rc.top,
     }

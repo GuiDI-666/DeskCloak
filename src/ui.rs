@@ -1,6 +1,6 @@
 use crate::model::{
-    AppConfig, BackgroundConfig, BackgroundKind, BuiltinIcon, DesktopItem, IconSource, ItemKind,
-    LocalViewMode, ScenePreset, UiTheme, WallpaperFit,
+    AppConfig, BackgroundConfig, BackgroundKind, BuiltinIcon, DesktopIconGrid, DesktopItem,
+    IconSource, ItemKind, LocalViewMode, ScenePreset, UiTheme, WallpaperFit,
 };
 use crate::overlay::{
     apply_window_titlebar_theme, capture_monitor_as_recorder, capture_window_rgba,
@@ -12,7 +12,9 @@ use crate::widgets::{
     primary_button, secondary_button, segmented_control, toggle_switch, tool_tile_button, Icon,
     ThemePalette,
 };
-use crate::win_icon::extract_file_icon_rgba;
+use crate::win_icon::{
+    extract_file_icon_rgba, pick_shortcut_or_program_file, resolve_desktop_display_name,
+};
 use egui::{
     Align2, Color32, ColorImage, CornerRadius, FontData, FontDefinitions, FontFamily, FontId,
     Frame, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions,
@@ -57,6 +59,8 @@ pub struct DeskCloakApp {
     selected_item_id: Option<u64>,
     selected_monitor_idx: usize,
     drag_mode: Option<DragMode>,
+    drag_orig_slot: Option<(usize, usize)>,
+    drag_target_slot: Option<(usize, usize)>,
     snap_guide_x: Option<f32>,
     snap_guide_y: Option<f32>,
     really_quit: bool,
@@ -66,6 +70,8 @@ pub struct DeskCloakApp {
     verify_msg: String,
 
     renaming_scene: bool,
+    focus_rename_box: bool,
+    scroll_to_active_scene: bool,
     toast_msg: Option<(String, Instant)>,
 
     ui_shot_path: Option<String>,
@@ -110,6 +116,8 @@ impl DeskCloakApp {
             selected_item_id: first_sel,
             selected_monitor_idx: 0,
             drag_mode: None,
+            drag_orig_slot: None,
+            drag_target_slot: None,
             snap_guide_x: None,
             snap_guide_y: None,
             really_quit: false,
@@ -117,6 +125,8 @@ impl DeskCloakApp {
             verify_tex: None,
             verify_msg: String::new(),
             renaming_scene: false,
+            focus_rename_box: false,
+            scroll_to_active_scene: false,
             toast_msg: None,
             ui_shot_path,
             ui_shot_frames: 0,
@@ -242,6 +252,24 @@ impl DeskCloakApp {
         monitors.get(self.selected_monitor_idx)
     }
 
+    fn current_icon_grid(&mut self, monitors: &[MonitorInfo], grid_px: (i32, i32)) -> DesktopIconGrid {
+        if let Some(m) = self.current_monitor(monitors) {
+            DesktopIconGrid::from_monitor(
+                m.width,
+                m.height,
+                m.work_left,
+                m.work_top,
+                m.work_width,
+                m.work_height,
+                m.left,
+                m.top,
+                grid_px,
+            )
+        } else {
+            DesktopIconGrid::from_monitor(1920, 1080, 0, 0, 1920, 1032, 0, 0, grid_px)
+        }
+    }
+
     fn refresh_preview_texture(&mut self, ctx: &egui::Context, aspect: f32) {
         let has_clock = self
             .config
@@ -307,7 +335,13 @@ impl DeskCloakApp {
         self.mark_changed(true);
     }
 
-    fn add_dropped_file(&mut self, path: &Path, norm_x: f32, norm_y: f32, as_wallpaper: bool) {
+    fn add_dropped_file(
+        &mut self,
+        path: &Path,
+        norm_pos: Option<(f32, f32)>,
+        as_wallpaper: bool,
+        grid: DesktopIconGrid,
+    ) {
         let path_str = path.to_string_lossy().to_string();
         let ext = path
             .extension()
@@ -334,6 +368,7 @@ impl DeskCloakApp {
         }
 
         if is_image {
+            let (norm_x, norm_y) = norm_pos.unwrap_or((0.5, 0.45));
             let (mut w, mut h) = (0.18f32, 0.22f32);
             if let Ok((iw, ih)) = probe_image_info(&path_str) {
                 if iw > 0 && ih > 0 {
@@ -359,22 +394,26 @@ impl DeskCloakApp {
             });
             self.set_toast("已添加图片贴纸（按住 Shift 拖入可设为壁纸）");
         } else {
+            // 严格按 Windows 桌面真实名称（.lnk 绝不替换成目标 .exe 名称）+ 原生 48×48 高清图标
             let label = extract_file_icon_rgba(&path_str)
                 .map(|(_, _, _, name)| name)
-                .unwrap_or_else(|| {
-                    path.file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("快捷方式")
-                        .to_string()
-                });
-            let w = 0.052;
-            let h = 0.098;
+                .unwrap_or_else(|| resolve_desktop_display_name(&path_str, None));
+
+            let slot = match norm_pos {
+                Some((nx, ny)) => {
+                    let target = grid.norm_to_slot(nx - grid.cell_w * 0.5, ny - grid.cell_h * 0.5);
+                    grid.nearest_free_slot(&self.config.active_scene().items, target, None)
+                }
+                None => grid.first_free_slot(&self.config.active_scene().items),
+            };
+            let (gx, gy) = grid.slot_to_norm(slot.0, slot.1);
+
             self.add_item(DesktopItem {
                 id: 0,
-                x: (norm_x - w * 0.5).clamp(0.0, 1.0 - w),
-                y: (norm_y - h * 0.5).clamp(0.0, 1.0 - h),
-                w,
-                h,
+                x: gx,
+                y: gy,
+                w: grid.cell_w,
+                h: grid.cell_h,
                 opacity: 1.0,
                 visible: true,
                 locked: false,
@@ -384,7 +423,7 @@ impl DeskCloakApp {
                     text_color: [244, 247, 252],
                 },
             });
-            self.set_toast(format!("已提取「{label}」图标并摆放到假桌面"));
+            self.set_toast(format!("已按桌面原名「{label}」自动对齐网格摆放"));
         }
     }
 
@@ -617,7 +656,7 @@ impl DeskCloakApp {
     // =========================================================================
     // 左侧栏：方案 + 摆件工具箱 + 图层树
     // =========================================================================
-    fn draw_left_panel(&mut self, ctx: &egui::Context) {
+    fn draw_left_panel(&mut self, ctx: &egui::Context, grid: DesktopIconGrid) {
         let pal = self.palette();
         egui::SidePanel::left("left_panel")
             .exact_width(256.0)
@@ -669,7 +708,10 @@ impl DeskCloakApp {
                             self.config.scenes.push(sc);
                             self.config.active_scene_id = id;
                             self.selected_item_id = None;
-                            self.renaming_scene = false;
+                            // 自动弹出顶部完整命名框并把新方案滚进列表可视区
+                            self.renaming_scene = true;
+                            self.focus_rename_box = true;
+                            self.scroll_to_active_scene = true;
                             self.mark_changed(true);
                         }
                         if icon_button(
@@ -693,6 +735,7 @@ impl DeskCloakApp {
                             self.config.scenes.push(copy);
                             self.config.active_scene_id = id;
                             self.renaming_scene = false;
+                            self.scroll_to_active_scene = true;
                             self.mark_changed(true);
                         }
                         if icon_button(
@@ -707,49 +750,76 @@ impl DeskCloakApp {
                         .clicked()
                         {
                             self.renaming_scene = !self.renaming_scene;
+                            if self.renaming_scene {
+                                self.focus_rename_box = true;
+                            }
                         }
                     });
                 });
 
+                // 独立的重命名输入区：位于滚动列表上方，完整撑满宽度，绝不被裁剪！
                 if self.renaming_scene {
-                    ui.horizontal(|ui| {
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(&mut self.config.active_scene_mut().name)
-                                .desired_width(172.0),
-                        );
-                        if resp.changed() {
-                            self.config_save_pending = true;
-                        }
-                        let enter_hit =
-                            resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        if secondary_button(ui, &pal, "确定", Some(48.0), 26.0).clicked()
-                            || enter_hit
-                            || resp.lost_focus()
-                        {
-                            if self.config.active_scene().name.trim().is_empty() {
-                                self.config.active_scene_mut().name = "未命名方案".into();
-                            }
-                            self.renaming_scene = false;
-                            self.mark_changed(true);
-                        }
-                    });
+                    Frame::new()
+                        .fill(pal.bg_card)
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(Margin::same(6))
+                        .stroke(Stroke::new(1.0_f32, pal.accent))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let edit_w = (ui.available_width() - 56.0).max(110.0);
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(
+                                        &mut self.config.active_scene_mut().name,
+                                    )
+                                    .desired_width(edit_w)
+                                    .hint_text("输入方案名称"),
+                                );
+                                if self.focus_rename_box {
+                                    resp.request_focus();
+                                    self.focus_rename_box = false;
+                                }
+                                if resp.changed() {
+                                    self.config_save_pending = true;
+                                }
+                                let enter_hit = resp.has_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                let esc_hit = resp.has_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Escape));
+                                if secondary_button(ui, &pal, "确定", Some(48.0), 26.0).clicked()
+                                    || enter_hit
+                                    || esc_hit
+                                {
+                                    if self.config.active_scene().name.trim().is_empty() {
+                                        self.config.active_scene_mut().name = "未命名方案".into();
+                                    }
+                                    self.renaming_scene = false;
+                                    self.mark_changed(true);
+                                }
+                            });
+                        });
                 }
 
                 let mut switch_to: Option<String> = None;
                 let mut delete_scene_id: Option<String> = None;
                 let scene_count = self.config.scenes.len();
                 let active_id = self.config.active_scene_id.clone();
+                let need_scroll = self.scroll_to_active_scene;
 
                 egui::ScrollArea::vertical()
                     .id_salt("scenes_scroll")
-                    .max_height(116.0)
+                    .max_height(164.0)
+                    .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.spacing_mut().item_spacing.y = 4.0;
                         for sc in &self.config.scenes {
                             let is_active = sc.id == active_id;
                             let avail_w = ui.available_width();
                             let (row_rect, _) =
-                                ui.allocate_exact_size(Vec2::new(avail_w, 33.0), Sense::hover());
+                                ui.allocate_exact_size(Vec2::new(avail_w, 34.0), Sense::hover());
+                            if is_active && need_scroll {
+                                ui.scroll_to_rect(row_rect, Some(egui::Align::Center));
+                                self.scroll_to_active_scene = false;
+                            }
                             let hovered = ui.rect_contains_pointer(row_rect);
 
                             // 物理拆分：左侧方案切换热区 & 右侧删除热区，绝不重叠冲突
@@ -881,12 +951,15 @@ impl DeskCloakApp {
                     .spacing([8.0, 8.0])
                     .show(ui, |ui| {
                         if tool_tile_button(ui, &pal, Icon::Folder, "假图标", tile_w).clicked() {
+                            let (col, row) =
+                                grid.first_free_slot(&self.config.active_scene().items);
+                            let (gx, gy) = grid.slot_to_norm(col, row);
                             self.add_item(DesktopItem {
                                 id: 0,
-                                x: 0.08,
-                                y: 0.08,
-                                w: 0.048,
-                                h: 0.095,
+                                x: gx,
+                                y: gy,
+                                w: grid.cell_w,
+                                h: grid.cell_h,
                                 opacity: 1.0,
                                 visible: true,
                                 locked: false,
@@ -900,14 +973,11 @@ impl DeskCloakApp {
                             });
                         }
                         if tool_tile_button(ui, &pal, Icon::AppWindow, "导入程序", tile_w)
-                            .on_hover_text("从本地 .exe / .lnk / 文件夹提取真实图标")
+                            .on_hover_text("从桌面选择 .lnk 快捷方式或 .exe（严格保留桌面原名与原生高清图标）")
                             .clicked()
                         {
-                            if let Some(p) = rfd::FileDialog::new()
-                                .set_title("选择程序、快捷方式或图标文件")
-                                .pick_file()
-                            {
-                                self.add_dropped_file(&p, 0.14, 0.18, false);
+                            if let Some(p) = pick_shortcut_or_program_file(self.editor_hwnd) {
+                                self.add_dropped_file(&p, None, false, grid);
                             }
                         }
                         ui.end_row();
@@ -918,7 +988,7 @@ impl DeskCloakApp {
                                 .add_filter("图片文件", &["png", "jpg", "jpeg", "webp", "bmp"])
                                 .pick_file()
                             {
-                                self.add_dropped_file(&p, 0.5, 0.45, false);
+                                self.add_dropped_file(&p, Some((0.5, 0.45)), false, grid);
                             }
                         }
                         if tool_tile_button(ui, &pal, Icon::Type, "文字便签", tile_w).clicked() {
@@ -1636,19 +1706,15 @@ impl DeskCloakApp {
                                 }
                             });
                         ui.add_space(8.0);
-                        if secondary_button(ui, pal, "从 .exe / .lnk / 图片提取...", Some(242.0), 30.0)
+                        if secondary_button(ui, pal, "从 .lnk / .exe / 图片提取...", Some(242.0), 30.0)
                             .clicked()
                         {
-                            if let Some(p) = rfd::FileDialog::new()
-                                .set_title("选择程序、快捷方式或图片")
-                                .pick_file()
-                            {
+                            if let Some(p) = pick_shortcut_or_program_file(self.editor_hwnd) {
                                 let ps = p.to_string_lossy().to_string();
-                                if let Some((_, _, _, name)) = extract_file_icon_rgba(&ps) {
-                                    if label.trim().is_empty() || label == "新建文件夹" {
-                                        *label = name;
-                                    }
-                                }
+                                let new_name = extract_file_icon_rgba(&ps)
+                                    .map(|(_, _, _, name)| name)
+                                    .unwrap_or_else(|| resolve_desktop_display_name(&ps, None));
+                                *label = new_name;
                                 *icon = IconSource::FilePath { path: ps };
                                 changed = true;
                             }
@@ -1910,7 +1976,12 @@ impl DeskCloakApp {
     // =========================================================================
     // 中央工作台：录屏输出监视画布
     // =========================================================================
-    fn draw_center_canvas(&mut self, ctx: &egui::Context, monitors: &[MonitorInfo]) {
+    fn draw_center_canvas(
+        &mut self,
+        ctx: &egui::Context,
+        monitors: &[MonitorInfo],
+        grid: DesktopIconGrid,
+    ) {
         let pal = self.palette();
         let active_mon = self.current_monitor(monitors).cloned();
         let aspect = active_mon
@@ -1981,13 +2052,21 @@ impl DeskCloakApp {
                             self.save_config_now();
                         }
                         ui.label(
-                            RichText::new("网格对齐")
+                            RichText::new("自动吸附网格")
                                 .size(12.5)
                                 .color(pal.text_secondary),
                         );
                         top_divider(ui, &pal);
+                        if secondary_button(ui, &pal, "整理图标", Some(74.0), 26.0)
+                            .on_hover_text("按 Windows 原生桌面顺序（从上到下纵向排满换列）自动排齐全部假图标")
+                            .clicked()
+                        {
+                            grid.auto_arrange_icons(&mut self.config.active_scene_mut().items);
+                            self.mark_changed(true);
+                            self.set_toast("已按 Windows 原生桌面网格整齐排列图标");
+                        }
                         ui.label(
-                            RichText::new("拖入图片或 .exe 至画布可直接摆放")
+                            RichText::new("拖入图片或 .lnk/.exe 可直接摆放")
                                 .size(12.0)
                                 .color(pal.text_muted),
                         );
@@ -2068,6 +2147,54 @@ impl DeskCloakApp {
                     painter.line_segment(
                         [Pos2::new(canvas_rect.left(), sy), Pos2::new(canvas_rect.right(), sy)],
                         Stroke::new(1.0_f32, pal.accent),
+                    );
+                }
+
+                // 拖动假图标时浮现柔和的 Windows 原生桌面格子参考线 + 目标落格高亮预览
+                if let Some((tc, tr)) = self.drag_target_slot {
+                    let grid_line =
+                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 18));
+                    for c in 0..=grid.cols {
+                        let lx = canvas_rect.left()
+                            + (grid.origin_x + c as f32 * grid.cell_w) * canvas_rect.width();
+                        if lx <= canvas_rect.right() + 1.0 {
+                            painter.line_segment(
+                                [Pos2::new(lx, canvas_rect.top()), Pos2::new(lx, canvas_rect.bottom())],
+                                grid_line,
+                            );
+                        }
+                    }
+                    for r in 0..=grid.rows {
+                        let ly = canvas_rect.top()
+                            + (grid.origin_y + r as f32 * grid.cell_h) * canvas_rect.height();
+                        if ly <= canvas_rect.bottom() + 1.0 {
+                            painter.line_segment(
+                                [Pos2::new(canvas_rect.left(), ly), Pos2::new(canvas_rect.right(), ly)],
+                                grid_line,
+                            );
+                        }
+                    }
+                    let (sx, sy) = grid.slot_to_norm(tc, tr);
+                    let slot_rect = Rect::from_min_size(
+                        Pos2::new(
+                            canvas_rect.left() + sx * canvas_rect.width(),
+                            canvas_rect.top() + sy * canvas_rect.height(),
+                        ),
+                        Vec2::new(
+                            grid.cell_w * canvas_rect.width(),
+                            grid.cell_h * canvas_rect.height(),
+                        ),
+                    );
+                    painter.rect_filled(
+                        slot_rect,
+                        CornerRadius::same(5),
+                        Color32::from_rgba_unmultiplied(59, 130, 246, 38),
+                    );
+                    painter.rect_stroke(
+                        slot_rect,
+                        CornerRadius::same(5),
+                        Stroke::new(1.4_f32, pal.accent),
+                        StrokeKind::Inside,
                     );
                 }
 
@@ -2164,8 +2291,8 @@ impl DeskCloakApp {
                                 .iter()
                                 .rev()
                                 .find(|it| it.visible && item_screen_rect(canvas_rect, it).contains(p))
-                                .map(|it| (it.id, it.x, it.y, it.locked));
-                            if let Some((id, ix, iy, locked)) = hit {
+                                .map(|it| (it.id, it.x, it.y, it.locked, matches!(it.kind, ItemKind::FakeIcon { .. })));
+                            if let Some((id, ix, iy, locked, is_icon)) = hit {
                                 self.selected_item_id = Some(id);
                                 if !locked {
                                     self.drag_mode = Some(DragMode::Move {
@@ -2173,12 +2300,22 @@ impl DeskCloakApp {
                                         offset_x: norm_x - ix,
                                         offset_y: norm_y - iy,
                                     });
+                                    self.drag_orig_slot = if is_icon {
+                                        Some(grid.norm_to_slot(ix, iy))
+                                    } else {
+                                        None
+                                    };
+                                    self.drag_target_slot = self.drag_orig_slot;
                                 } else {
                                     self.drag_mode = None;
+                                    self.drag_orig_slot = None;
+                                    self.drag_target_slot = None;
                                 }
                             } else {
                                 self.selected_item_id = None;
                                 self.drag_mode = None;
+                                self.drag_orig_slot = None;
+                                self.drag_target_slot = None;
                             }
                         }
                     }
@@ -2199,15 +2336,50 @@ impl DeskCloakApp {
                                 offset_x,
                                 offset_y,
                             } => {
-                                if let Some(it) = self
+                                let is_icon = self
+                                    .config
+                                    .active_scene()
+                                    .items
+                                    .iter()
+                                    .find(|i| i.id == item_id)
+                                    .map(|i| matches!(i.kind, ItemKind::FakeIcon { .. }))
+                                    .unwrap_or(false);
+
+                                if is_icon && snap {
+                                    // 假桌面图标：严格吸附到 Windows 原生桌面网格 (col, row)
+                                    let raw_x = norm_x - offset_x;
+                                    let raw_y = norm_y - offset_y;
+                                    let slot = grid.norm_to_slot(raw_x, raw_y);
+                                    self.drag_target_slot = Some(slot);
+                                    let (sx, sy) = grid.slot_to_norm(slot.0, slot.1);
+                                    if let Some(it) = self
+                                        .config
+                                        .active_scene_mut()
+                                        .items
+                                        .iter_mut()
+                                        .find(|i| i.id == item_id)
+                                    {
+                                        if (it.x - sx).abs() > 0.0001 || (it.y - sy).abs() > 0.0001
+                                        {
+                                            it.x = sx;
+                                            it.y = sy;
+                                            it.w = grid.cell_w;
+                                            it.h = grid.cell_h;
+                                            self.mark_changed(false);
+                                        }
+                                    }
+                                } else if let Some(it) = self
                                     .config
                                     .active_scene_mut()
                                     .items
                                     .iter_mut()
                                     .find(|i| i.id == item_id)
                                 {
-                                    let mut nx = (norm_x - offset_x).clamp(0.0, (1.0 - it.w).max(0.0));
-                                    let mut ny = (norm_y - offset_y).clamp(0.0, (1.0 - it.h).max(0.0));
+                                    self.drag_target_slot = None;
+                                    let mut nx =
+                                        (norm_x - offset_x).clamp(0.0, (1.0 - it.w).max(0.0));
+                                    let mut ny =
+                                        (norm_y - offset_y).clamp(0.0, (1.0 - it.h).max(0.0));
                                     if snap {
                                         nx = (nx * 100.0).round() / 100.0;
                                         ny = (ny * 100.0).round() / 100.0;
@@ -2263,7 +2435,63 @@ impl DeskCloakApp {
                 if (resp.drag_stopped() || ctx.input(|i| i.pointer.primary_released()))
                     && self.drag_mode.is_some()
                 {
+                    // 若松手时假图标落在已被另一图标占据的网格，自动与原格交换或避让至最近空位
+                    if let (Some(DragMode::Move { item_id, .. }), Some(target_slot)) =
+                        (self.drag_mode, self.drag_target_slot)
+                    {
+                        let occupant_id = self
+                            .config
+                            .active_scene()
+                            .items
+                            .iter()
+                            .find(|i| {
+                                i.id != item_id
+                                    && matches!(i.kind, ItemKind::FakeIcon { .. })
+                                    && grid.norm_to_slot(i.x, i.y) == target_slot
+                            })
+                            .map(|i| i.id);
+                        if let Some(occ_id) = occupant_id {
+                            if let Some(orig) = self.drag_orig_slot {
+                                if orig != target_slot {
+                                    // 互换位置（与 Windows 原生桌面交互一致）
+                                    let (ox, oy) = grid.slot_to_norm(orig.0, orig.1);
+                                    if let Some(occ) = self
+                                        .config
+                                        .active_scene_mut()
+                                        .items
+                                        .iter_mut()
+                                        .find(|i| i.id == occ_id && !i.locked)
+                                    {
+                                        occ.x = ox;
+                                        occ.y = oy;
+                                        self.preview_dirty = true;
+                                    } else {
+                                        let free = grid.nearest_free_slot(
+                                            &self.config.active_scene().items,
+                                            target_slot,
+                                            Some(item_id),
+                                        );
+                                        let (fx, fy) = grid.slot_to_norm(free.0, free.1);
+                                        if let Some(me) = self
+                                            .config
+                                            .active_scene_mut()
+                                            .items
+                                            .iter_mut()
+                                            .find(|i| i.id == item_id)
+                                        {
+                                            me.x = fx;
+                                            me.y = fy;
+                                            self.preview_dirty = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     self.drag_mode = None;
+                    self.drag_orig_slot = None;
+                    self.drag_target_slot = None;
                     self.snap_guide_x = None;
                     self.snap_guide_y = None;
                     self.push_to_engine_now();
@@ -2273,19 +2501,15 @@ impl DeskCloakApp {
                 let dropped = ctx.input(|i| i.raw.dropped_files.clone());
                 let shift_down = ctx.input(|i| i.modifiers.shift);
                 if !dropped.is_empty() {
-                    let drop_pos = pointer_pos
-                        .map(|p| {
-                            (
-                                ((p.x - canvas_rect.left()) / canvas_rect.width()).clamp(0.05, 0.92),
-                                ((p.y - canvas_rect.top()) / canvas_rect.height()).clamp(0.05, 0.88),
-                            )
-                        })
-                        .unwrap_or((0.5, 0.45));
-                    for (idx, f) in dropped.iter().enumerate() {
+                    let drop_pos = pointer_pos.map(|p| {
+                        (
+                            ((p.x - canvas_rect.left()) / canvas_rect.width()).clamp(0.02, 0.96),
+                            ((p.y - canvas_rect.top()) / canvas_rect.height()).clamp(0.02, 0.92),
+                        )
+                    });
+                    for f in &dropped {
                         if let Some(path) = &f.path {
-                            let ox = (drop_pos.0 + idx as f32 * 0.04).min(0.9);
-                            let oy = (drop_pos.1 + idx as f32 * 0.04).min(0.85);
-                            self.add_dropped_file(path, ox, oy, shift_down);
+                            self.add_dropped_file(path, drop_pos, shift_down, grid);
                         }
                     }
                 }
@@ -2451,12 +2675,14 @@ impl eframe::App for DeskCloakApp {
             self.save_config_now();
         }
 
-        let monitors = self.engine.status().monitors;
+        let st = self.engine.status();
+        let monitors = st.monitors;
+        let icon_grid = self.current_icon_grid(&monitors, st.desktop_icon_grid_px);
 
         self.draw_top_bar(ctx, &monitors);
-        self.draw_left_panel(ctx);
+        self.draw_left_panel(ctx, icon_grid);
         self.draw_right_inspector(ctx);
-        self.draw_center_canvas(ctx, &monitors);
+        self.draw_center_canvas(ctx, &monitors, icon_grid);
         self.draw_verify_modal(ctx, &monitors);
 
         if let Some(shot_path) = self.ui_shot_path.clone() {
@@ -2785,6 +3011,8 @@ mod ui_interaction_tests {
             selected_item_id: None,
             selected_monitor_idx: 0,
             drag_mode: None,
+            drag_orig_slot: None,
+            drag_target_slot: None,
             snap_guide_x: None,
             snap_guide_y: None,
             really_quit: false,
@@ -2792,6 +3020,8 @@ mod ui_interaction_tests {
             verify_tex: None,
             verify_msg: String::new(),
             renaming_scene: false,
+            focus_rename_box: false,
+            scroll_to_active_scene: false,
             toast_msg: None,
             ui_shot_path: None,
             ui_shot_frames: 0,
@@ -2820,10 +3050,11 @@ mod ui_interaction_tests {
                 work_width: 1920,
                 work_height: 1032,
             }];
+            let grid = app.current_icon_grid(&monitors, (76, 100));
             app.draw_top_bar(c, &monitors);
-            app.draw_left_panel(c);
+            app.draw_left_panel(c, grid);
             app.draw_right_inspector(c);
-            app.draw_center_canvas(c, &monitors);
+            app.draw_center_canvas(c, &monitors, grid);
         });
     }
 
