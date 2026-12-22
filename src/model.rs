@@ -1,6 +1,19 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// 控制台界面主题（默认明亮浅色，支持顶栏一键切换）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UiTheme {
+    Light,
+    Dark,
+}
+
+impl Default for UiTheme {
+    fn default() -> Self {
+        Self::Light
+    }
+}
+
 /// 本机肉眼看到的视觉模式（不影响录屏软件，录屏软件始终只看假桌面）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LocalViewMode {
@@ -242,6 +255,8 @@ pub struct AppConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default)]
+    pub ui_theme: UiTheme,
+    #[serde(default)]
     pub local_view_mode: LocalViewMode,
     /// 控制台主窗口是否对 OBS/录屏隐身（默认开启，录屏时调整假桌面也不会穿帮）
     #[serde(default = "default_true")]
@@ -263,6 +278,7 @@ impl Default for AppConfig {
         let active_scene_id = scenes[0].id.clone();
         Self {
             enabled: true,
+            ui_theme: UiTheme::Light,
             local_view_mode: LocalViewMode::FullRealDesktop,
             exclude_editor_from_capture: true,
             snap_to_grid: true,

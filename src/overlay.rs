@@ -142,38 +142,36 @@ pub fn set_window_capture_excluded(hwnd: isize, excluded: bool) -> bool {
     }
 }
 
-/// 为主窗口启用 Windows 11 原生沉浸深色标题栏，并将标题栏底色与顶栏 #0F0F10 严丝合缝同步
-pub fn apply_immersive_dark_titlebar(hwnd: isize) {
+/// 按浅色/深色主题动态同步 Windows 11 原生标题栏外观与底色，彻底消除割裂感
+pub fn apply_window_titlebar_theme(hwnd: isize, dark: bool) {
     if hwnd == 0 {
         return;
     }
     unsafe {
         let h = hwnd as HWND;
-        let dark: i32 = 1;
+        let dark_flag: i32 = if dark { 1 } else { 0 };
         let _ = DwmSetWindowAttribute(
             h,
             DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
-            &dark as *const _ as *const c_void,
+            &dark_flag as *const _ as *const c_void,
             std::mem::size_of::<i32>() as u32,
         );
-        // DWMWA_CAPTION_COLOR = 35, COLORREF (0x00BBGGRR) => #0F0F10
-        let caption_color: u32 = 0x00100F0F;
+        // COLORREF (0x00BBGGRR): 深色 #0F0F10，浅色 #F4F5F7
+        let caption_color: u32 = if dark { 0x00100F0F } else { 0x00F7F5F4 };
         let _ = DwmSetWindowAttribute(
             h,
             35,
             &caption_color as *const _ as *const c_void,
             std::mem::size_of::<u32>() as u32,
         );
-        // DWMWA_TEXT_COLOR = 36 => #A1A1AA
-        let text_color: u32 = 0x00AAA1A1;
+        let text_color: u32 = if dark { 0x00C8C8D0 } else { 0x0037291F };
         let _ = DwmSetWindowAttribute(
             h,
             36,
             &text_color as *const _ as *const c_void,
             std::mem::size_of::<u32>() as u32,
         );
-        // DWMWA_BORDER_COLOR = 34 => #26262B
-        let border_color: u32 = 0x002B2626;
+        let border_color: u32 = if dark { 0x002B2626 } else { 0x00DCE0E8 };
         let _ = DwmSetWindowAttribute(
             h,
             34,

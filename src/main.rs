@@ -47,8 +47,15 @@ fn main() {
 
     let mut config = AppConfig::load_or_default();
     if ui_shot_path.is_some() {
-        // UI 截图模式不改动真实桌面状态，仅展示真实主窗口视觉
+        // UI 截图模式不改动真实桌面状态，支持 --theme light / dark 分别抓拍双主题验收
         config.enabled = false;
+        if let Some(t) = std::env::args().skip_while(|a| a != "--theme").nth(1) {
+            config.ui_theme = if t.eq_ignore_ascii_case("dark") {
+                crate::model::UiTheme::Dark
+            } else {
+                crate::model::UiTheme::Light
+            };
+        }
     }
     let shared_font = load_system_cjk_font_bytes();
     let engine = OverlayEngineHandle::start(config.clone(), shared_font.clone());
