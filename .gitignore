@@ -1,0 +1,9 @@
+# Rust build outputs
+/target/
+**/*.rs.bk
+*.pdb
+
+# Local workspace temp / user configs
+geminiwork/
+deskcloak_config.json
+*.log

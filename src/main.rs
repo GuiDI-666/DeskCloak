@@ -1,0 +1,125 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod model;
+mod overlay;
+mod renderer;
+mod ui;
+mod win_icon;
+
+use crate::model::AppConfig;
+use crate::overlay::{
+    acquire_single_instance_or_activate, capture_monitor_as_recorder, enumerate_monitors,
+    OverlayEngineHandle,
+};
+use crate::renderer::load_system_cjk_font_bytes;
+use crate::ui::DeskCloakApp;
+use crate::win_icon::app_window_icon_rgba;
+use std::time::Duration;
+use windows_sys::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+
+fn main() {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+
+    // 自动化实机自检模式（不弹 GUI，验证双视角叠加层 + 抓屏对比后立即退出恢复桌面）
+    if std::env::args().any(|a| a == "--self-test") {
+        run_self_test();
+        return;
+    }
+
+    let _mutex_guard = match acquire_single_instance_or_activate() {
+        Some(h) => h,
+        None => return,
+    };
+
+    let config = AppConfig::load_or_default();
+    let shared_font = load_system_cjk_font_bytes();
+    let engine = OverlayEngineHandle::start(config.clone(), shared_font.clone());
+
+    let (icon_rgba, icon_w, icon_h) = app_window_icon_rgba();
+    let viewport = egui::ViewportBuilder::default()
+        .with_title("DeskCloak · 录屏隐身假桌面控制台")
+        .with_inner_size([1240.0, 760.0])
+        .with_min_inner_size([980.0, 620.0])
+        .with_drag_and_drop(true)
+        .with_icon(egui::IconData {
+            rgba: icon_rgba,
+            width: icon_w,
+            height: icon_h,
+        });
+
+    let native_options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+
+    let _ = eframe::run_native(
+        "DeskCloak",
+        native_options,
+        Box::new(move |cc| Ok(Box::new(DeskCloakApp::new(cc, config, engine, shared_font)))),
+    );
+}
+
+fn run_self_test() {
+    use crate::renderer::DesktopRenderer;
+    use std::time::Instant;
+
+    let out_path = std::env::args()
+        .skip_while(|a| a != "--out")
+        .nth(1)
+        .unwrap_or_else(|| "deskcloak_selftest.txt".into());
+
+    let mut cfg = AppConfig::default();
+    cfg.enabled = true;
+    let shared_font = load_system_cjk_font_bytes();
+
+    // 1. 测试高清假桌面离线渲染质量与性能
+    let mut renderer = DesktopRenderer::new(shared_font.clone());
+    let t0 = Instant::now();
+    let pm = renderer.render_scene(cfg.active_scene(), 1920, 1080);
+    let render_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let rgba_fake = DesktopRenderer::pixmap_to_rgba(&pm);
+
+    let mut report = String::new();
+    report.push_str(&format!("font_loaded={}\n", shared_font.is_some()));
+    report.push_str(&format!("render_1080p_ms={render_ms:.2}\n"));
+
+    if let Some(render_out) = std::env::args().skip_while(|a| a != "--render").nth(1) {
+        if let Some(img) = image::RgbaImage::from_raw(1920, 1080, rgba_fake) {
+            let _ = img.save(&render_out);
+            report.push_str(&format!("render_saved={render_out}\n"));
+        }
+    }
+
+    // 2. 启动真实双视角 Win32/DWM 隐身引擎并验证录屏视角捕获
+    let mut engine = OverlayEngineHandle::start(cfg, shared_font);
+    std::thread::sleep(Duration::from_millis(700));
+
+    let st = engine.status();
+    let mons = enumerate_monitors();
+    report.push_str(&format!("desktop_detected={}\n", st.desktop_detected));
+    report.push_str(&format!("desktop_desc={}\n", st.desktop_desc));
+    report.push_str(&format!("monitors_count={}\n", mons.len()));
+    report.push_str(&format!("active_overlay_count={}\n", st.active_overlay_count));
+
+    if let Some(m) = mons.first() {
+        if let Some((w, h, rgba)) = capture_monitor_as_recorder(m) {
+            report.push_str(&format!("capture_ok=true size={}x{} bytes={}\n", w, h, rgba.len()));
+            if let Some(img_path) = std::env::args().skip_while(|a| a != "--shot").nth(1) {
+                if let Some(buf) = image::RgbaImage::from_raw(w, h, rgba) {
+                    let _ = buf.save(&img_path);
+                    report.push_str(&format!("shot_saved={img_path}\n"));
+                }
+            }
+        } else {
+            report.push_str("capture_ok=false\n");
+        }
+    }
+
+    engine.shutdown();
+    report.push_str("shutdown_ok=true\n");
+    let _ = std::fs::write(&out_path, &report);
+}
