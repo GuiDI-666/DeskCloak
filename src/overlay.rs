@@ -39,9 +39,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     LWA_ALPHA, LWA_COLORKEY, MA_NOACTIVATE, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING,
     MF_UNCHECKED, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE,
     SW_SHOW, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
-    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINEVENT_OUTOFCONTEXT, WM_APP, WM_DESTROY, WM_ERASEBKGND,
-    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_PAINT, WM_RBUTTONUP, WM_TIMER,
-    WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINEVENT_OUTOFCONTEXT, WM_APP, WM_CLOSE, WM_DESTROY,
+    WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_PAINT, WM_RBUTTONUP,
+    WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TRANSPARENT, WS_POPUP,
 };
 
@@ -94,7 +94,7 @@ pub struct EngineStatus {
 #[derive(Debug, Clone)]
 pub enum TrayEvent {
     ShowEditor,
-    ToggleEnabled,
+    SetEnabled(bool),
     SetLocalViewMode(LocalViewMode),
     SwitchScene(String),
     QuitApp,
@@ -425,6 +425,7 @@ pub struct OverlayEngineHandle {
     tray_rx: mpsc::Receiver<TrayEvent>,
     host_hwnd: Arc<AtomicIsize>,
     editor_hwnd: Arc<AtomicIsize>,
+    force_quit: Arc<AtomicBool>,
     status: Arc<Mutex<EngineStatus>>,
     egui_ctx: Arc<Mutex<Option<egui::Context>>>,
     join_handle: Option<thread::JoinHandle<()>>,
@@ -436,11 +437,13 @@ impl OverlayEngineHandle {
         let (tray_tx, tray_rx) = mpsc::channel::<TrayEvent>();
         let host_hwnd = Arc::new(AtomicIsize::new(0));
         let editor_hwnd = Arc::new(AtomicIsize::new(0));
+        let force_quit = Arc::new(AtomicBool::new(false));
         let status = Arc::new(Mutex::new(EngineStatus::default()));
         let egui_ctx: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
 
         let host_clone = host_hwnd.clone();
         let editor_clone = editor_hwnd.clone();
+        let fq_clone = force_quit.clone();
         let status_clone = status.clone();
         let ctx_clone = egui_ctx.clone();
 
@@ -452,6 +455,7 @@ impl OverlayEngineHandle {
                 tray_tx,
                 host_clone,
                 editor_clone,
+                fq_clone,
                 status_clone,
                 ctx_clone,
             );
@@ -462,10 +466,15 @@ impl OverlayEngineHandle {
             tray_rx,
             host_hwnd,
             editor_hwnd,
+            force_quit,
             status,
             egui_ctx,
             join_handle: Some(join_handle),
         }
+    }
+
+    pub fn is_force_quit_requested(&self) -> bool {
+        self.force_quit.load(Ordering::SeqCst)
     }
 
     pub fn bind_ui(&self, hwnd: isize, ctx: egui::Context) {
@@ -651,6 +660,7 @@ struct EngineState {
     cmd_rx: mpsc::Receiver<EngineCommand>,
     tray_tx: mpsc::Sender<TrayEvent>,
     editor_hwnd: Arc<AtomicIsize>,
+    force_quit: Arc<AtomicBool>,
     status: Arc<Mutex<EngineStatus>>,
     egui_ctx: Arc<Mutex<Option<egui::Context>>>,
     last_clock_sec: u32,
@@ -678,6 +688,7 @@ fn run_engine_thread(
     tray_tx: mpsc::Sender<TrayEvent>,
     host_hwnd_out: Arc<AtomicIsize>,
     editor_hwnd: Arc<AtomicIsize>,
+    force_quit: Arc<AtomicBool>,
     status: Arc<Mutex<EngineStatus>>,
     egui_ctx: Arc<Mutex<Option<egui::Context>>>,
 ) {
@@ -725,6 +736,7 @@ fn run_engine_thread(
             cmd_rx,
             tray_tx,
             editor_hwnd,
+            force_quit,
             status,
             egui_ctx,
             last_clock_sec: 99,
@@ -873,6 +885,7 @@ impl EngineState {
         for ov in self.overlays.drain(..) {
             ov.destroy();
         }
+        self.last_rendered_scene = None;
     }
 
     unsafe fn sync_overlays(&mut self, force_redraw: bool) {
@@ -888,16 +901,13 @@ impl EngineState {
             return;
         }
 
-        // 筛选需要启用的显示器列表
-        let active_monitors: Vec<MonitorInfo> = if self.config.enabled_monitors.is_empty() {
-            self.monitors.clone()
-        } else {
-            self.monitors
-                .iter()
-                .filter(|m| self.config.enabled_monitors.contains(&m.device_name))
-                .cloned()
-                .collect()
-        };
+        // 筛选需要启用的显示器列表（黑名单机制：全部关掉时返回空，绝不反向全开）
+        let active_monitors: Vec<MonitorInfo> = self
+            .monitors
+            .iter()
+            .filter(|m| self.config.is_monitor_enabled(&m.device_name))
+            .cloned()
+            .collect();
 
         // 如果显示器拓扑变化（热插拔/分辨率变/开关某屏），重建叠加层
         let topo_mismatch = self.overlays.len() != active_monitors.len()
@@ -1236,27 +1246,41 @@ impl EngineState {
             CMD_OPEN_UI => self.notify_show_editor(),
             CMD_TOGGLE_ENABLED => {
                 self.config.enabled = !self.config.enabled;
+                let _ = self.config.save();
                 self.sync_overlays(false);
-                self.send_tray_event(TrayEvent::ToggleEnabled);
+                self.send_tray_event(TrayEvent::SetEnabled(self.config.enabled));
             }
             CMD_VIEW_FULL_REAL => {
                 self.config.local_view_mode = LocalViewMode::FullRealDesktop;
+                let _ = self.config.save();
                 self.sync_overlays(false);
                 self.send_tray_event(TrayEvent::SetLocalViewMode(LocalViewMode::FullRealDesktop));
             }
             CMD_VIEW_ICONS_OVER_FAKE => {
                 self.config.local_view_mode = LocalViewMode::RealIconsOverFake;
+                let _ = self.config.save();
                 self.sync_overlays(false);
                 self.send_tray_event(TrayEvent::SetLocalViewMode(LocalViewMode::RealIconsOverFake));
             }
             CMD_QUIT => {
+                let _ = self.config.save();
+                self.force_quit.store(true, Ordering::SeqCst);
                 self.send_tray_event(TrayEvent::QuitApp);
+                // 即使主窗隐藏在托盘不触发 egui update，发 WM_CLOSE 也能立即唤醒并干净退出
+                let hwnd = self.editor_hwnd.load(Ordering::SeqCst);
+                if hwnd != 0 {
+                    ShowWindow(hwnd as HWND, SW_SHOW);
+                    PostMessageW(hwnd as HWND, WM_CLOSE, 0, 0);
+                } else {
+                    PostQuitMessage(0);
+                }
             }
             c if c >= CMD_PRESET_BASE => {
                 let idx = (c - CMD_PRESET_BASE) as usize;
                 if let Some(sc) = self.config.scenes.get(idx) {
                     let id = sc.id.clone();
                     self.config.active_scene_id = id.clone();
+                    let _ = self.config.save();
                     self.sync_overlays(true);
                     self.send_tray_event(TrayEvent::SwitchScene(id));
                 }

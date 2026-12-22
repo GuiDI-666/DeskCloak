@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// 控制台界面主题（默认明亮浅色，支持顶栏一键切换）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +43,14 @@ impl Default for WallpaperFit {
     }
 }
 
+/// 背景类型标识
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackgroundKind {
+    Solid,
+    Gradient,
+    Image,
+}
+
 /// 假桌面背景配置
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
@@ -69,12 +77,117 @@ pub enum BackgroundConfig {
     },
 }
 
+impl BackgroundConfig {
+    pub fn kind(&self) -> BackgroundKind {
+        match self {
+            Self::Solid { .. } => BackgroundKind::Solid,
+            Self::Gradient { .. } => BackgroundKind::Gradient,
+            Self::Image { .. } => BackgroundKind::Image,
+        }
+    }
+}
+
 impl Default for BackgroundConfig {
     fn default() -> Self {
         Self::Gradient {
             top_left: [17, 25, 42],
             bottom_right: [10, 14, 24],
             subtle_grid: true,
+        }
+    }
+}
+
+/// 独立记忆每种背景模式的参数，切换“质感渐变 / 本地图片 / 纯色”时永不清空上次设置
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BackgroundMemory {
+    #[serde(default = "default_solid_bg_color")]
+    pub solid_color: [u8; 3],
+    #[serde(default = "default_grad_tl")]
+    pub grad_top_left: [u8; 3],
+    #[serde(default = "default_grad_br")]
+    pub grad_bottom_right: [u8; 3],
+    #[serde(default)]
+    pub grad_subtle_grid: bool,
+    #[serde(default)]
+    pub image_path: String,
+    #[serde(default)]
+    pub image_fit: WallpaperFit,
+    #[serde(default)]
+    pub image_darken: f32,
+    #[serde(default)]
+    pub image_blur: f32,
+}
+
+fn default_solid_bg_color() -> [u8; 3] {
+    [18, 22, 30]
+}
+fn default_grad_tl() -> [u8; 3] {
+    [18, 32, 54]
+}
+fn default_grad_br() -> [u8; 3] {
+    [10, 15, 28]
+}
+
+impl Default for BackgroundMemory {
+    fn default() -> Self {
+        Self {
+            solid_color: default_solid_bg_color(),
+            grad_top_left: default_grad_tl(),
+            grad_bottom_right: default_grad_br(),
+            grad_subtle_grid: false,
+            image_path: String::new(),
+            image_fit: WallpaperFit::Cover,
+            image_darken: 0.0,
+            image_blur: 0.0,
+        }
+    }
+}
+
+impl BackgroundMemory {
+    pub fn record_from(&mut self, bg: &BackgroundConfig) {
+        match bg {
+            BackgroundConfig::Solid { color } => {
+                self.solid_color = *color;
+            }
+            BackgroundConfig::Gradient {
+                top_left,
+                bottom_right,
+                subtle_grid,
+            } => {
+                self.grad_top_left = *top_left;
+                self.grad_bottom_right = *bottom_right;
+                self.grad_subtle_grid = *subtle_grid;
+            }
+            BackgroundConfig::Image {
+                path,
+                fit,
+                darken,
+                blur,
+            } => {
+                self.image_path = path.clone();
+                self.image_fit = *fit;
+                self.image_darken = *darken;
+                self.image_blur = *blur;
+            }
+        }
+    }
+
+    pub fn build_kind(&self, kind: BackgroundKind) -> BackgroundConfig {
+        match kind {
+            BackgroundKind::Solid => BackgroundConfig::Solid {
+                color: self.solid_color,
+            },
+            BackgroundKind::Gradient => BackgroundConfig::Gradient {
+                top_left: self.grad_top_left,
+                bottom_right: self.grad_bottom_right,
+                subtle_grid: self.grad_subtle_grid,
+            },
+            BackgroundKind::Image => BackgroundConfig::Image {
+                path: self.image_path.clone(),
+                fit: self.image_fit,
+                darken: self.image_darken,
+                blur: self.image_blur,
+            },
         }
     }
 }
@@ -246,7 +359,26 @@ pub struct ScenePreset {
     pub id: String,
     pub name: String,
     pub background: BackgroundConfig,
+    /// 各背景模式独立记忆，切换标签时保留之前的图片/颜色/参数
+    #[serde(default)]
+    pub bg_memory: BackgroundMemory,
     pub items: Vec<DesktopItem>,
+}
+
+impl ScenePreset {
+    /// 将当前激活的背景参数同步进记忆槽
+    pub fn sync_background_memory(&mut self) {
+        self.bg_memory.record_from(&self.background);
+    }
+
+    /// 切换背景类型（先保存当前类型参数，再恢复目标类型记忆的参数）
+    pub fn switch_background_kind(&mut self, target: BackgroundKind) {
+        if self.background.kind() == target {
+            return;
+        }
+        self.bg_memory.record_from(&self.background);
+        self.background = self.bg_memory.build_kind(target);
+    }
 }
 
 /// 全局应用配置（JSON 持久化）
@@ -264,9 +396,9 @@ pub struct AppConfig {
     /// 画布拖拽时是否开启网格对齐
     #[serde(default = "default_true")]
     pub snap_to_grid: bool,
-    /// 目标生效显示器名称列表；为空表示全部显示器均启用
+    /// 被用户关闭护航的显示器设备名黑名单（为空表示全部显示器启用，关闭全部屏幕也不会反向全开）
     #[serde(default)]
-    pub enabled_monitors: Vec<String>,
+    pub disabled_monitors: Vec<String>,
     pub active_scene_id: String,
     pub next_item_id: u64,
     pub scenes: Vec<ScenePreset>,
@@ -282,7 +414,7 @@ impl Default for AppConfig {
             local_view_mode: LocalViewMode::FullRealDesktop,
             exclude_editor_from_capture: true,
             snap_to_grid: true,
-            enabled_monitors: Vec::new(),
+            disabled_monitors: Vec::new(),
             active_scene_id,
             next_item_id: 100,
             scenes,
@@ -307,6 +439,30 @@ impl AppConfig {
         &mut self.scenes[idx]
     }
 
+    pub fn switch_scene(&mut self, scene_id: &str) -> bool {
+        if self.active_scene_id == scene_id {
+            return false;
+        }
+        if self.scenes.iter().any(|s| s.id == scene_id) {
+            self.active_scene_id = scene_id.to_string();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn is_monitor_enabled(&self, device_name: &str) -> bool {
+        !self.disabled_monitors.iter().any(|d| d == device_name)
+    }
+
+    pub fn set_monitor_enabled(&mut self, device_name: &str, enabled: bool) {
+        if enabled {
+            self.disabled_monitors.retain(|d| d != device_name);
+        } else if !self.disabled_monitors.iter().any(|d| d == device_name) {
+            self.disabled_monitors.push(device_name.to_string());
+        }
+    }
+
     pub fn alloc_id(&mut self) -> u64 {
         let id = self.next_item_id;
         self.next_item_id = self.next_item_id.saturating_add(1);
@@ -321,7 +477,6 @@ impl AppConfig {
                 if portable.exists() {
                     return portable;
                 }
-                // 检测 EXE 所在目录是否可写
                 let probe = dir.join(".deskcloak_write_test");
                 if std::fs::write(&probe, b"").is_ok() {
                     let _ = std::fs::remove_file(&probe);
@@ -333,35 +488,51 @@ impl AppConfig {
         base.join("DeskCloak").join("deskcloak_config.json")
     }
 
-    pub fn load_or_default() -> Self {
-        let path = Self::config_path();
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&text) {
-                if cfg.scenes.is_empty() {
-                    cfg.scenes = default_presets();
-                }
-                if !cfg.scenes.iter().any(|s| s.id == cfg.active_scene_id) {
-                    cfg.active_scene_id = cfg.scenes[0].id.clone();
-                }
-                return cfg;
-            }
+    pub fn load_from_path(path: &Path) -> Option<Self> {
+        let text = std::fs::read_to_string(path).ok()?;
+        let mut cfg = serde_json::from_str::<AppConfig>(&text).ok()?;
+        if cfg.scenes.is_empty() {
+            cfg.scenes = default_presets();
         }
-        Self::default()
+        for sc in &mut cfg.scenes {
+            sc.sync_background_memory();
+        }
+        if !cfg.scenes.iter().any(|s| s.id == cfg.active_scene_id) {
+            cfg.active_scene_id = cfg.scenes[0].id.clone();
+        }
+        Some(cfg)
     }
 
-    pub fn save(&self) -> std::io::Result<()> {
+    pub fn load_or_default() -> Self {
         let path = Self::config_path();
+        Self::load_from_path(&path).unwrap_or_default()
+    }
+
+    /// 原子落盘写入（写临时文件再覆盖，避免意外中断破坏配置 JSON）
+    pub fn save_to_path(&self, path: &Path) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-        std::fs::write(path, json)
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, &json)?;
+        if std::fs::rename(&tmp, path).is_err() {
+            // Windows 目标文件存在时 rename 可能返回 AlreadyExists，回退直接覆盖并清临时文件
+            std::fs::write(path, &json)?;
+            let _ = std::fs::remove_file(&tmp);
+        }
+        Ok(())
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        let path = Self::config_path();
+        self.save_to_path(&path)
     }
 }
 
 pub fn default_presets() -> Vec<ScenePreset> {
-    vec![
+    let mut presets = vec![
         ScenePreset {
             id: "clean_desk".into(),
             name: "极简清净桌面".into(),
@@ -370,6 +541,7 @@ pub fn default_presets() -> Vec<ScenePreset> {
                 bottom_right: [10, 15, 28],
                 subtle_grid: false,
             },
+            bg_memory: BackgroundMemory::default(),
             items: vec![
                 DesktopItem {
                     id: 1,
@@ -449,6 +621,7 @@ pub fn default_presets() -> Vec<ScenePreset> {
                 bottom_right: [11, 13, 19],
                 subtle_grid: true,
             },
+            bg_memory: BackgroundMemory::default(),
             items: vec![
                 DesktopItem {
                     id: 10,
@@ -564,7 +737,145 @@ pub fn default_presets() -> Vec<ScenePreset> {
                 bottom_right: [14, 18, 28],
                 subtle_grid: false,
             },
+            bg_memory: BackgroundMemory::default(),
             items: Vec::new(),
         },
-    ]
+    ];
+    for p in &mut presets {
+        p.sync_background_memory();
+    }
+    presets
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_scene_switching_and_persistence() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.active_scene_id, "clean_desk");
+        assert!(cfg.switch_scene("studio_zones"));
+        assert_eq!(cfg.active_scene().name, "录屏分区工作台");
+        assert!(!cfg.switch_scene("non_existent"));
+        assert_eq!(cfg.active_scene_id, "studio_zones");
+
+        let tmp = std::env::temp_dir().join("deskcloak_unit_test_cfg.json");
+        let _ = std::fs::remove_file(&tmp);
+        cfg.save_to_path(&tmp).expect("save config");
+        let reloaded = AppConfig::load_from_path(&tmp).expect("load config");
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(reloaded.active_scene_id, "studio_zones");
+        assert_eq!(reloaded.ui_theme, UiTheme::Light);
+    }
+
+    #[test]
+    fn test_background_memory_preserves_all_modes() {
+        let mut cfg = AppConfig::default();
+        let sc = cfg.active_scene_mut();
+
+        // 1. 切到本地图片并配置自定义路径与参数
+        sc.switch_background_kind(BackgroundKind::Image);
+        sc.background = BackgroundConfig::Image {
+            path: r"C:\wallpapers\clean.png".into(),
+            fit: WallpaperFit::Contain,
+            darken: 0.35,
+            blur: 4.5,
+        };
+        sc.sync_background_memory();
+
+        // 2. 切到纯色并修改自定义颜色
+        sc.switch_background_kind(BackgroundKind::Solid);
+        sc.background = BackgroundConfig::Solid { color: [12, 34, 56] };
+        sc.sync_background_memory();
+
+        // 3. 切到渐变并开启网格
+        sc.switch_background_kind(BackgroundKind::Gradient);
+        sc.background = BackgroundConfig::Gradient {
+            top_left: [1, 2, 3],
+            bottom_right: [4, 5, 6],
+            subtle_grid: true,
+        };
+        sc.sync_background_memory();
+
+        // 4. 切回本地图片 -> 原路径/填充/压暗/虚化必须原封不动保留！
+        sc.switch_background_kind(BackgroundKind::Image);
+        assert_eq!(
+            sc.background,
+            BackgroundConfig::Image {
+                path: r"C:\wallpapers\clean.png".into(),
+                fit: WallpaperFit::Contain,
+                darken: 0.35,
+                blur: 4.5,
+            }
+        );
+
+        // 5. 切回纯色 -> 自定义纯色必须原封不动保留！
+        sc.switch_background_kind(BackgroundKind::Solid);
+        assert_eq!(sc.background, BackgroundConfig::Solid { color: [12, 34, 56] });
+
+        // 6. 切回渐变 -> 自定义渐变与网格必须原封不动保留！
+        sc.switch_background_kind(BackgroundKind::Gradient);
+        assert_eq!(
+            sc.background,
+            BackgroundConfig::Gradient {
+                top_left: [1, 2, 3],
+                bottom_right: [4, 5, 6],
+                subtle_grid: true,
+            }
+        );
+
+        // 7. 序列化落盘再重载，记忆同样保留！
+        let tmp = std::env::temp_dir().join("deskcloak_unit_test_bg_mem.json");
+        cfg.save_to_path(&tmp).expect("save");
+        let mut reloaded = AppConfig::load_from_path(&tmp).expect("load");
+        let _ = std::fs::remove_file(&tmp);
+        reloaded
+            .active_scene_mut()
+            .switch_background_kind(BackgroundKind::Image);
+        assert_eq!(
+            reloaded.active_scene().background,
+            BackgroundConfig::Image {
+                path: r"C:\wallpapers\clean.png".into(),
+                fit: WallpaperFit::Contain,
+                darken: 0.35,
+                blur: 4.5,
+            }
+        );
+    }
+
+    #[test]
+    fn test_monitor_disable_all_does_not_re_enable_all() {
+        let mut cfg = AppConfig::default();
+        assert!(cfg.is_monitor_enabled(r"\\.\DISPLAY1"));
+        assert!(cfg.is_monitor_enabled(r"\\.\DISPLAY2"));
+        cfg.set_monitor_enabled(r"\\.\DISPLAY1", false);
+        cfg.set_monitor_enabled(r"\\.\DISPLAY2", false);
+        assert!(!cfg.is_monitor_enabled(r"\\.\DISPLAY1"));
+        assert!(!cfg.is_monitor_enabled(r"\\.\DISPLAY2"));
+        cfg.set_monitor_enabled(r"\\.\DISPLAY1", true);
+        assert!(cfg.is_monitor_enabled(r"\\.\DISPLAY1"));
+        assert!(!cfg.is_monitor_enabled(r"\\.\DISPLAY2"));
+    }
+
+    #[test]
+    fn test_legacy_json_without_bg_memory_loads_cleanly() {
+        let legacy = r#"{
+            "enabled": true,
+            "active_scene_id": "s1",
+            "next_item_id": 10,
+            "scenes": [{
+                "id": "s1",
+                "name": "老配置",
+                "background": { "kind": "Solid", "color": [99, 88, 77] },
+                "items": []
+            }]
+        }"#;
+        let tmp = std::env::temp_dir().join("deskcloak_unit_test_legacy.json");
+        std::fs::write(&tmp, legacy).unwrap();
+        let cfg = AppConfig::load_from_path(&tmp).expect("legacy load");
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(cfg.ui_theme, UiTheme::Light);
+        assert_eq!(cfg.active_scene().bg_memory.solid_color, [99, 88, 77]);
+    }
 }

@@ -35,7 +35,7 @@ pub fn extract_file_icon_rgba(path: &str) -> Option<(u32, u32, Vec<u8>, String)>
         .to_string();
 
     if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "bmp" | "webp" | "ico") {
-        if let Ok(img) = image::open(path) {
+        if let Ok(img) = crate::renderer::decode_image_by_magic(path) {
             let rgba = img.to_rgba8();
             let (w, h) = rgba.dimensions();
             return Some((w, h, rgba.into_raw(), fallback_name));

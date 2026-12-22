@@ -6,6 +6,7 @@ use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
 use chrono::Local;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::UNIX_EPOCH;
 use tiny_skia::{
     Color, FillRule, FilterQuality, GradientStop, LinearGradient, Paint, PathBuilder, Pixmap,
     PixmapPaint, Point, PremultipliedColorU8, Rect, SpreadMode, Stroke, Transform,
@@ -46,9 +47,45 @@ fn load_bold_font_bytes() -> Option<Vec<u8>> {
     None
 }
 
+/// 按文件魔数自动探测格式加载图片（兼容“假后缀”如 .jpg 实际是 .webp/.png 的常见壁纸文件）
+pub fn decode_image_by_magic(path: &str) -> Result<image::DynamicImage, String> {
+    let reader = image::ImageReader::open(path)
+        .map_err(|e| format!("无法打开文件：{e}"))?
+        .with_guessed_format()
+        .map_err(|e| format!("无法识别图片格式：{e}"))?;
+    reader
+        .decode()
+        .map_err(|e| format!("图片解码失败：{e}"))
+}
+
+/// 校验本地图片是否可被成功解码，返回 (宽, 高) 或中文错误信息
+pub fn probe_image_info(path: &str) -> Result<(u32, u32), String> {
+    if path.trim().is_empty() {
+        return Err("尚未选择图片文件".into());
+    }
+    let img = decode_image_by_magic(path)?;
+    Ok((img.width(), img.height()))
+}
+
+fn file_stamp(path: &str) -> (u64, u64) {
+    if let Ok(meta) = std::fs::metadata(path) {
+        let len = meta.len();
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        (len, mtime)
+    } else {
+        (0, 0)
+    }
+}
+
 #[derive(Clone, PartialEq)]
 struct BgCacheKey {
     bg: BackgroundConfig,
+    file_sig: (u64, u64),
     width: u32,
     height: u32,
 }
@@ -58,7 +95,7 @@ pub struct DesktopRenderer {
     font_regular: Option<FontVec>,
     font_bold: Option<FontVec>,
     bg_cache: Option<(BgCacheKey, Pixmap)>,
-    raw_image_cache: HashMap<String, Option<Arc<Pixmap>>>,
+    raw_image_cache: HashMap<(String, u64, u64), Arc<Pixmap>>,
     file_icon_cache: HashMap<String, Option<Arc<Pixmap>>>,
     builtin_icon_cache: HashMap<(u8, u32), Arc<Pixmap>>,
 }
@@ -125,8 +162,13 @@ impl DesktopRenderer {
     }
 
     fn get_or_render_background(&mut self, bg: &BackgroundConfig, w: u32, h: u32) -> Pixmap {
+        let file_sig = match bg {
+            BackgroundConfig::Image { path, .. } => file_stamp(path),
+            _ => (0, 0),
+        };
         let key = BgCacheKey {
             bg: bg.clone(),
+            file_sig,
             width: w,
             height: h,
         };
@@ -206,19 +248,25 @@ impl DesktopRenderer {
         if path.trim().is_empty() {
             return None;
         }
-        if let Some(entry) = self.raw_image_cache.get(path) {
-            return entry.clone();
+        let (len, mtime) = file_stamp(path);
+        let cache_key = (path.to_string(), len, mtime);
+        if let Some(pm) = self.raw_image_cache.get(&cache_key) {
+            return Some(pm.clone());
         }
-        let loaded = image::open(path).ok().and_then(|img| {
+        let loaded = decode_image_by_magic(path).ok().and_then(|img| {
             let rgba = img.to_rgba8();
             let (iw, ih) = rgba.dimensions();
             rgba_to_premul_pixmap(iw, ih, rgba.as_raw()).map(Arc::new)
         });
-        if self.raw_image_cache.len() > 32 {
-            self.raw_image_cache.clear();
+        if let Some(pm) = loaded {
+            if self.raw_image_cache.len() > 32 {
+                self.raw_image_cache.clear();
+            }
+            self.raw_image_cache.insert(cache_key, pm.clone());
+            Some(pm)
+        } else {
+            None
         }
-        self.raw_image_cache.insert(path.to_string(), loaded.clone());
-        loaded
     }
 
     fn load_file_icon_pixmap(&mut self, path: &str) -> Option<Arc<Pixmap>> {
@@ -1056,4 +1104,48 @@ fn fast_blur_pixmap(src: &Pixmap, radius: f32) -> Pixmap {
         }
     }
     small
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{BackgroundConfig, BackgroundMemory, ScenePreset, WallpaperFit};
+
+    #[test]
+    fn test_magic_format_wallpaper_and_scene_render() {
+        // 生成一张真实 PNG 图片，但故意存成 .jpg 假后缀，验证魔数探测能正常解码渲染
+        let mut img = image::RgbaImage::new(64, 64);
+        for px in img.pixels_mut() {
+            *px = image::Rgba([220, 60, 40, 255]);
+        }
+        let fake_jpg = std::env::temp_dir().join("deskcloak_test_png_named_as.jpg");
+        let mut png_bytes = Vec::new();
+        {
+            let mut cursor = std::io::Cursor::new(&mut png_bytes);
+            img.write_to(&mut cursor, image::ImageFormat::Png).unwrap();
+        }
+        std::fs::write(&fake_jpg, &png_bytes).unwrap();
+
+        let path_str = fake_jpg.to_string_lossy().to_string();
+        let (w, h) = probe_image_info(&path_str).expect("probe mismatched extension image");
+        assert_eq!((w, h), (64, 64));
+
+        let mut renderer = DesktopRenderer::new(None);
+        let scene = ScenePreset {
+            id: "t".into(),
+            name: "test".into(),
+            background: BackgroundConfig::Image {
+                path: path_str,
+                fit: WallpaperFit::Cover,
+                darken: 0.0,
+                blur: 0.0,
+            },
+            bg_memory: BackgroundMemory::default(),
+            items: Vec::new(),
+        };
+        let pm = renderer.render_scene(&scene, 128, 72);
+        let _ = std::fs::remove_file(&fake_jpg);
+        let mid = pm.pixel(64, 36).unwrap();
+        assert!(mid.red() > 200 && mid.green() < 80 && mid.blue() < 60, "expected red wallpaper pixel, got {:?}", mid);
+    }
 }
