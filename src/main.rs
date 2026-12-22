@@ -45,18 +45,24 @@ fn main() {
         None
     };
 
-    let mut config = AppConfig::load_or_default();
-    if ui_shot_path.is_some() {
-        // UI 截图模式不改动真实桌面状态，支持 --theme light / dark 分别抓拍双主题验收
-        config.enabled = false;
+    let config = if ui_shot_path.is_some() {
+        // UI 截图模式隔离默认配置，不读取也不改写用户系统临时目录中的真实配置
+        let mut cfg = AppConfig {
+            enabled: false,
+            ..Default::default()
+        };
         if let Some(t) = std::env::args().skip_while(|a| a != "--theme").nth(1) {
-            config.ui_theme = if t.eq_ignore_ascii_case("dark") {
+            cfg.ui_theme = if t.eq_ignore_ascii_case("dark") {
                 crate::model::UiTheme::Dark
             } else {
                 crate::model::UiTheme::Light
             };
         }
-    }
+        cfg
+    } else {
+        let _ = std::fs::create_dir_all(AppConfig::config_dir());
+        AppConfig::load_or_default()
+    };
     let shared_font = load_system_cjk_font_bytes();
     let engine = OverlayEngineHandle::start(config.clone(), shared_font.clone());
 
@@ -74,6 +80,12 @@ fn main() {
 
     let native_options = eframe::NativeOptions {
         viewport,
+        persist_window: ui_shot_path.is_none(),
+        persistence_path: if ui_shot_path.is_none() {
+            Some(AppConfig::config_dir())
+        } else {
+            None
+        },
         ..Default::default()
     };
 

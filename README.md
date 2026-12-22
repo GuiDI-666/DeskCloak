@@ -43,7 +43,7 @@
   * **丰富自定义摆件**：支持假桌面图标、图片 / 透明 PNG Logo 贴纸、文字 / 便签信息卡（支持透明水印或磨砂卡片）、实时时钟与日期组件、桌面整理分区底板。
 * **三模式壁纸背景独立记忆 + 多方案管理**
   * 支持 **质感渐变（含暗纹网格）/ 本地图片（含压暗与虚化，按文件魔数解码兼容假后缀图片）/ 纯色** 三种背景模式，相互切换永不丢失各自已调参数；
-  * 支持多套场景方案一键切换、新建、复制、重命名与删除，所有修改立即原子落盘至同目录 `deskcloak_config.json`。
+  * 支持多套场景方案一键切换、新建、复制、重命名与删除，所有修改立即原子落盘至系统临时目录 `%TEMP%\DeskCloak\deskcloak_config.json`（EXE 所在目录零残留，旧版同目录配置首次启动自动无感迁移）。
 * **现代化双主题界面 & 一键验证录屏视角**
   * 默认清爽浅色主题，支持右上角一键切换深色主题，并联动 Windows 11 原生标题栏配色；
   * 内置 **「验证录屏视角」** 一键实拍弹窗，不用开 OBS 也能立刻核对录屏端实际采集画面；
@@ -113,7 +113,7 @@ cargo clippy --all-targets
 cargo build --release
 ```
 
-编译产物位于 `target/release/DeskCloak.exe`，单文件可直接拷贝使用，配置文件默认生成在同目录 `deskcloak_config.json`（若目录只读则自动回退到 `%APPDATA%\DeskCloak\deskcloak_config.json`）。
+编译产物位于 `target/release/DeskCloak.exe`，单文件可直接放在桌面或任意目录运行且零附带文件残留；持久化配置文件与窗口状态统一保存在系统临时目录 `%TEMP%\DeskCloak\`（`deskcloak_config.json`）。
 
 ---
 

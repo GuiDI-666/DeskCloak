@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.4.3 (2026-12-22)
+
+* 将持久化配置文件与窗口状态统一迁移至系统临时目录 `%TEMP%\DeskCloak\`（`deskcloak_config.json` 与 `app.ron`），直接把 `DeskCloak.exe` 放在桌面或任意文件夹运行都不会产生附带文件。
+* 新增首次启动无感迁移逻辑：自动识别旧版本位于 EXE 同目录或 `%APPDATA%\DeskCloak\` 的 `deskcloak_config.json` 并迁移至 `%TEMP%\DeskCloak\deskcloak_config.json`。
+* `--ui-shot` 自动化预览模式完全隔离默认配置与窗口持久化状态，避免读写用户真实配置。
+
 ## v0.4.2 (2026-12-22)
 
 * 修复高 DPI 缩放（如 125%）或窄窗口下画布顶栏拖放提示与分辨率文字重叠的问题，并将拖放提示移至监视器预览框下方居中呈现；同时优化底栏提示消息避免与状态栏重叠。

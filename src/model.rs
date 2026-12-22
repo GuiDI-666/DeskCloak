@@ -597,23 +597,35 @@ impl AppConfig {
         id
     }
 
-    /// 配置文件路径：优先与 EXE 同目录（方便绿色便携），若目录只读则回退至 %APPDATA%\DeskCloak\
+    /// 持久化数据目录：统一置于系统临时目录 `%TEMP%\DeskCloak\`，保持 EXE 所在目录零残留
+    pub fn config_dir() -> PathBuf {
+        std::env::temp_dir().join("DeskCloak")
+    }
+
+    /// 配置文件路径：统一存于系统临时目录 `%TEMP%\DeskCloak\deskcloak_config.json`
     pub fn config_path() -> PathBuf {
+        Self::config_dir().join("deskcloak_config.json")
+    }
+
+    /// 旧版本遗留配置候选路径（EXE 同目录 / %APPDATA%\DeskCloak），用于首次升级无感迁移
+    pub fn legacy_config_paths() -> Vec<PathBuf> {
+        let target = Self::config_path();
+        let mut paths = Vec::new();
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
                 let portable = dir.join("deskcloak_config.json");
-                if portable.exists() {
-                    return portable;
-                }
-                let probe = dir.join(".deskcloak_write_test");
-                if std::fs::write(&probe, b"").is_ok() {
-                    let _ = std::fs::remove_file(&probe);
-                    return portable;
+                if portable != target {
+                    paths.push(portable);
                 }
             }
         }
-        let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
-        base.join("DeskCloak").join("deskcloak_config.json")
+        if let Some(base) = dirs::config_dir() {
+            let roaming = base.join("DeskCloak").join("deskcloak_config.json");
+            if roaming != target && !paths.contains(&roaming) {
+                paths.push(roaming);
+            }
+        }
+        paths
     }
 
     pub fn load_from_path(path: &Path) -> Option<Self> {
@@ -631,9 +643,24 @@ impl AppConfig {
         Some(cfg)
     }
 
+    /// 加载配置：优先读取目标路径；若不存在则自动从旧版本路径迁移并持久化到目标路径
+    pub fn load_with_migration(target: &Path, legacy_paths: &[PathBuf]) -> Self {
+        if let Some(cfg) = Self::load_from_path(target) {
+            return cfg;
+        }
+        for legacy in legacy_paths {
+            if let Some(cfg) = Self::load_from_path(legacy) {
+                let _ = cfg.save_to_path(target);
+                return cfg;
+            }
+        }
+        Self::default()
+    }
+
     pub fn load_or_default() -> Self {
         let path = Self::config_path();
-        Self::load_from_path(&path).unwrap_or_default()
+        let legacy = Self::legacy_config_paths();
+        Self::load_with_migration(&path, &legacy)
     }
 
     /// 原子落盘写入（写临时文件再覆盖，避免意外中断破坏配置 JSON）
@@ -1044,5 +1071,38 @@ mod tests {
         let _ = std::fs::remove_file(&tmp);
         assert_eq!(cfg.ui_theme, UiTheme::Light);
         assert_eq!(cfg.active_scene().bg_memory.solid_color, [99, 88, 77]);
+    }
+
+    #[test]
+    fn test_config_path_uses_system_temp_dir_and_migrates_legacy() {
+        let expected_dir = std::env::temp_dir().join("DeskCloak");
+        assert_eq!(AppConfig::config_dir(), expected_dir);
+        assert_eq!(
+            AppConfig::config_path(),
+            expected_dir.join("deskcloak_config.json")
+        );
+
+        let sandbox = std::env::temp_dir().join("deskcloak_unit_test_migration");
+        let _ = std::fs::remove_dir_all(&sandbox);
+        let legacy_path = sandbox.join("old_portable_config.json");
+        let target_path = sandbox.join("migrated").join("deskcloak_config.json");
+
+        let mut old_cfg = AppConfig {
+            ui_theme: UiTheme::Dark,
+            ..Default::default()
+        };
+        old_cfg.active_scene_mut().name = "迁移验证方案".into();
+        old_cfg.save_to_path(&legacy_path).expect("write legacy");
+
+        let loaded =
+            AppConfig::load_with_migration(&target_path, std::slice::from_ref(&legacy_path));
+        assert_eq!(loaded.ui_theme, UiTheme::Dark);
+        assert_eq!(loaded.active_scene().name, "迁移验证方案");
+        assert!(target_path.exists(), "migrated config must be persisted to target path");
+
+        let persisted = AppConfig::load_from_path(&target_path).expect("reload migrated");
+        assert_eq!(persisted.active_scene().name, "迁移验证方案");
+
+        let _ = std::fs::remove_dir_all(&sandbox);
     }
 }
