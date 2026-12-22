@@ -4,6 +4,7 @@ mod model;
 mod overlay;
 mod renderer;
 mod ui;
+mod widgets;
 mod win_icon;
 
 use crate::model::AppConfig;
@@ -24,26 +25,39 @@ fn main() {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 
-    // 自动化实机自检模式（不弹 GUI，验证双视角叠加层 + 抓屏对比后立即退出恢复桌面）
+    // 自动化实机自检模式（验证双视角引擎与离线渲染）
     if std::env::args().any(|a| a == "--self-test") {
         run_self_test();
         return;
     }
 
-    let _mutex_guard = match acquire_single_instance_or_activate() {
-        Some(h) => h,
-        None => return,
+    // 自动化 UI 实拍验收模式（启动真实窗口渲染几帧后 PrintWindow 截图并自动退出）
+    let ui_shot_path = std::env::args()
+        .skip_while(|a| a != "--ui-shot")
+        .nth(1);
+
+    let _mutex_guard = if ui_shot_path.is_none() {
+        match acquire_single_instance_or_activate() {
+            Some(h) => Some(h),
+            None => return,
+        }
+    } else {
+        None
     };
 
-    let config = AppConfig::load_or_default();
+    let mut config = AppConfig::load_or_default();
+    if ui_shot_path.is_some() {
+        // UI 截图模式不改动真实桌面状态，仅展示真实主窗口视觉
+        config.enabled = false;
+    }
     let shared_font = load_system_cjk_font_bytes();
     let engine = OverlayEngineHandle::start(config.clone(), shared_font.clone());
 
     let (icon_rgba, icon_w, icon_h) = app_window_icon_rgba();
     let viewport = egui::ViewportBuilder::default()
-        .with_title("DeskCloak · 录屏隐身假桌面控制台")
-        .with_inner_size([1240.0, 760.0])
-        .with_min_inner_size([980.0, 620.0])
+        .with_title("DeskCloak · 录屏隐身假桌面")
+        .with_inner_size([1280.0, 780.0])
+        .with_min_inner_size([1020.0, 640.0])
         .with_drag_and_drop(true)
         .with_icon(egui::IconData {
             rgba: icon_rgba,
@@ -59,7 +73,15 @@ fn main() {
     let _ = eframe::run_native(
         "DeskCloak",
         native_options,
-        Box::new(move |cc| Ok(Box::new(DeskCloakApp::new(cc, config, engine, shared_font)))),
+        Box::new(move |cc| {
+            Ok(Box::new(DeskCloakApp::new(
+                cc,
+                config,
+                engine,
+                shared_font,
+                ui_shot_path,
+            )))
+        }),
     );
 }
 

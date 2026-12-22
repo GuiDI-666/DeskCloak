@@ -10,9 +10,10 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use windows_sys::Win32::Foundation::{GetLastError, BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
-    DwmRegisterThumbnail, DwmUnregisterThumbnail, DwmUpdateThumbnailProperties,
-    DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_RECTSOURCE,
-    DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE,
+    DwmRegisterThumbnail, DwmSetWindowAttribute, DwmUnregisterThumbnail,
+    DwmUpdateThumbnailProperties, DWMWA_USE_IMMERSIVE_DARK_MODE, DWM_THUMBNAIL_PROPERTIES,
+    DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_RECTSOURCE, DWM_TNP_SOURCECLIENTAREAONLY,
+    DWM_TNP_VISIBLE,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateSolidBrush, DeleteDC,
@@ -138,6 +139,106 @@ pub fn set_window_capture_excluded(hwnd: isize, excluded: bool) -> bool {
             WDA_NONE
         };
         SetWindowDisplayAffinity(hwnd as HWND, flag) != 0
+    }
+}
+
+/// 为主窗口启用 Windows 11 原生沉浸深色标题栏，并将标题栏底色与顶栏 #0F0F10 严丝合缝同步
+pub fn apply_immersive_dark_titlebar(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        let h = hwnd as HWND;
+        let dark: i32 = 1;
+        let _ = DwmSetWindowAttribute(
+            h,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            &dark as *const _ as *const c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
+        // DWMWA_CAPTION_COLOR = 35, COLORREF (0x00BBGGRR) => #0F0F10
+        let caption_color: u32 = 0x00100F0F;
+        let _ = DwmSetWindowAttribute(
+            h,
+            35,
+            &caption_color as *const _ as *const c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+        // DWMWA_TEXT_COLOR = 36 => #A1A1AA
+        let text_color: u32 = 0x00AAA1A1;
+        let _ = DwmSetWindowAttribute(
+            h,
+            36,
+            &text_color as *const _ as *const c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+        // DWMWA_BORDER_COLOR = 34 => #26262B
+        let border_color: u32 = 0x002B2626;
+        let _ = DwmSetWindowAttribute(
+            h,
+            34,
+            &border_color as *const _ as *const c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+}
+
+/// 通过 PrintWindow(PW_RENDERFULLCONTENT) 抓拍指定窗口真实渲染画面（仅用于自测视觉验收）
+pub fn capture_window_rgba(hwnd: isize) -> Option<(u32, u32, Vec<u8>)> {
+    #[link(name = "user32")]
+    extern "system" {
+        fn PrintWindow(hwnd: HWND, hdc_blt: HDC, n_flags: u32) -> BOOL;
+    }
+    if hwnd == 0 {
+        return None;
+    }
+    unsafe {
+        let h = hwnd as HWND;
+        let mut rc: RECT = std::mem::zeroed();
+        if GetWindowRect(h, &mut rc) == 0 {
+            return None;
+        }
+        let w = (rc.right - rc.left).max(1);
+        let h_px = (rc.bottom - rc.top).max(1);
+        let screen_dc = GetDC(null_mut());
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        let mut bmi: BITMAPINFO = std::mem::zeroed();
+        bmi.bmiHeader = BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h_px,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            biSizeImage: 0,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        };
+        let mut bits: *mut c_void = null_mut();
+        let hbmp = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        if hbmp.is_null() || bits.is_null() {
+            DeleteDC(mem_dc);
+            ReleaseDC(null_mut(), screen_dc);
+            return None;
+        }
+        let old = SelectObject(mem_dc, hbmp);
+        // PW_RENDERFULLCONTENT = 2 (捕获 DWM/OpenGL 硬件加速内容)
+        PrintWindow(h, mem_dc, 2);
+        let src = std::slice::from_raw_parts(bits as *const u8, (w * h_px * 4) as usize);
+        let mut rgba = vec![255u8; (w * h_px * 4) as usize];
+        for i in 0..(w * h_px) as usize {
+            rgba[i * 4] = src[i * 4 + 2];
+            rgba[i * 4 + 1] = src[i * 4 + 1];
+            rgba[i * 4 + 2] = src[i * 4];
+            rgba[i * 4 + 3] = 255;
+        }
+        SelectObject(mem_dc, old);
+        DeleteObject(hbmp);
+        DeleteDC(mem_dc);
+        ReleaseDC(null_mut(), screen_dc);
+        Some((w as u32, h_px as u32, rgba))
     }
 }
 

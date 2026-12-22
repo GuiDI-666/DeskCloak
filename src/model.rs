@@ -201,7 +201,7 @@ fn default_card_radius() -> f32 {
     14.0
 }
 fn default_font_size() -> f32 {
-    18.0
+    24.0
 }
 fn default_true() -> bool {
     true
@@ -225,46 +225,6 @@ pub struct DesktopItem {
     #[serde(default)]
     pub locked: bool,
     pub kind: ItemKind,
-}
-
-impl DesktopItem {
-    pub fn display_name(&self) -> String {
-        match &self.kind {
-            ItemKind::FakeIcon { label, .. } => {
-                if label.trim().is_empty() {
-                    "假图标".into()
-                } else {
-                    format!("图标 · {}", label.trim())
-                }
-            }
-            ItemKind::ImageSticker { path, .. } => {
-                let fname = std::path::Path::new(path)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("未选图片");
-                format!("贴图 · {fname}")
-            }
-            ItemKind::TextCard { title, body, .. } => {
-                let s = if !title.trim().is_empty() {
-                    title.trim()
-                } else if !body.trim().is_empty() {
-                    body.trim()
-                } else {
-                    "空白文字卡"
-                };
-                let short: String = s.chars().take(12).collect();
-                format!("文字 · {short}")
-            }
-            ItemKind::ClockWidget { .. } => "小组件 · 实时时钟".into(),
-            ItemKind::ZonePanel { title, .. } => {
-                if title.trim().is_empty() {
-                    "分区底板".into()
-                } else {
-                    format!("分区 · {}", title.trim())
-                }
-            }
-        }
-    }
 }
 
 /// 一套完整的假桌面场景预设
@@ -553,10 +513,10 @@ pub fn default_presets() -> Vec<ScenePreset> {
                     locked: false,
                     kind: ItemKind::TextCard {
                         title: "录制演示环境".into(),
-                        body: "双击任意文字卡即可在控制台修改标题与说明，支持自由拖拽摆放。".into(),
+                        body: "双击画布中的文字卡即可在右侧编辑内容，支持自由拖拽摆放。".into(),
                         text_color: [236, 241, 249],
                         bg_color: [18, 24, 38, 210],
-                        font_size: 16.0,
+                        font_size: 22.0,
                         corner_radius: 14.0,
                         show_background: true,
                     },
