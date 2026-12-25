@@ -1,29 +1,24 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod icons;
 mod model;
-mod overlay;
+mod platform;
 mod renderer;
 mod ui;
 mod widgets;
-mod win_icon;
 
+use crate::icons::app_window_icon_rgba;
 use crate::model::AppConfig;
-use crate::overlay::{
+use crate::platform::{
     acquire_single_instance_or_activate, capture_monitor_as_recorder, enumerate_monitors,
-    OverlayEngineHandle,
+    init_process_dpi_awareness, OverlayEngineHandle,
 };
 use crate::renderer::load_system_cjk_font_bytes;
 use crate::ui::DeskCloakApp;
-use crate::win_icon::app_window_icon_rgba;
 use std::time::Duration;
-use windows_sys::Win32::UI::HiDpi::{
-    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
-};
 
 fn main() {
-    unsafe {
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    }
+    init_process_dpi_awareness();
 
     // 自动化实机自检模式（验证双视角引擎与离线渲染）
     if std::env::args().any(|a| a == "--self-test") {
@@ -143,6 +138,11 @@ fn run_self_test() {
 
     let st = engine.status();
     let mons = enumerate_monitors();
+    report.push_str(&format!("os_name={}\n", st.os_env.os_name));
+    report.push_str(&format!(
+        "native_dual_view_stealth={}\n",
+        st.capabilities.native_dual_view_stealth
+    ));
     report.push_str(&format!("desktop_detected={}\n", st.desktop_detected));
     report.push_str(&format!("desktop_desc={}\n", st.desktop_desc));
     report.push_str(&format!("monitors_count={}\n", mons.len()));

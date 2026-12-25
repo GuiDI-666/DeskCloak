@@ -1,6 +1,10 @@
+use super::{
+    capabilities_for_env, EngineCommand, EngineStatus, MonitorInfo, OsEnvironment, PlatformKind,
+    TrayEvent,
+};
+use crate::icons::{create_tray_hicon, to_wide_null};
 use crate::model::{AppConfig, ItemKind, LocalViewMode, ScenePreset};
 use crate::renderer::DesktopRenderer;
-use crate::win_icon::{create_tray_hicon, to_wide_null};
 use chrono::{Local, Timelike};
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
@@ -9,7 +13,9 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{GetLastError, BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, BOOL, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows_sys::Win32::Graphics::Dwm::{
     DwmRegisterThumbnail, DwmSetWindowAttribute, DwmUnregisterThumbnail,
     DwmUpdateThumbnailProperties, DWMWA_USE_IMMERSIVE_DARK_MODE, DWM_THUMBNAIL_PROPERTIES,
@@ -25,6 +31,9 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
 use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows_sys::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
 use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
     NOTIFYICONDATAW,
@@ -68,62 +77,39 @@ const CMD_PRESET_BASE: u32 = 2000;
 /// 用于透明透视真图标模式的罕见色键（BGR = 0x00FE00FE 洋红，绝不与普通窗口冲突）
 const MIRROR_COLORKEY: u32 = 0x00FE00FE;
 
-#[derive(Debug, Clone)]
-pub struct MonitorInfo {
-    pub device_name: String,
-    pub display_label: String,
-    pub primary: bool,
-    pub left: i32,
-    pub top: i32,
-    pub width: i32,
-    pub height: i32,
-    pub work_left: i32,
-    pub work_top: i32,
-    pub work_width: i32,
-    pub work_height: i32,
+pub struct SingleInstanceGuard {
+    handle: HANDLE,
 }
 
-/// 引擎与前端 UI 共享状态快照
-#[derive(Debug, Clone)]
-pub struct EngineStatus {
-    pub monitors: Vec<MonitorInfo>,
-    pub active_overlay_count: usize,
-    pub desktop_detected: bool,
-    pub desktop_desc: String,
-    /// 从本机真实桌面 SysListView32 读到的原生图标网格像素间距 (cx, cy)，默认 (76, 100)
-    pub desktop_icon_grid_px: (i32, i32),
-}
-
-impl Default for EngineStatus {
-    fn default() -> Self {
-        Self {
-            monitors: Vec::new(),
-            active_overlay_count: 0,
-            desktop_detected: false,
-            desktop_desc: String::new(),
-            desktop_icon_grid_px: (76, 100),
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                CloseHandle(self.handle);
+            }
         }
     }
 }
 
-/// 后台托盘向 UI 发出的回调事件
-#[derive(Debug, Clone)]
-pub enum TrayEvent {
-    ShowEditor,
-    SetEnabled(bool),
-    SetLocalViewMode(LocalViewMode),
-    SwitchScene(String),
-    QuitApp,
+pub fn init_process_dpi_awareness() {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
 }
 
-/// UI 发往后台引擎的指令
-pub enum EngineCommand {
-    ApplyConfig(AppConfig),
-    Shutdown,
+pub fn detect_os_environment() -> OsEnvironment {
+    OsEnvironment {
+        platform: PlatformKind::Windows,
+        os_name: "Windows 10/11".into(),
+        os_version: "10.0".into(),
+        windows_build: Some(19041),
+        linux_session: None,
+        desktop_env: "Windows Shell (DWM)".into(),
+    }
 }
 
 /// 单实例检测：如果已有 DeskCloak 实例运行，自动唤起它的编辑器窗口并返回 None
-pub fn acquire_single_instance_or_activate() -> Option<isize> {
+pub fn acquire_single_instance_or_activate() -> Option<SingleInstanceGuard> {
     unsafe {
         let name = to_wide_null("Local\\DeskCloak_SingleInstance_Mutex_v1");
         let h = CreateMutexW(null(), 1, name.as_ptr());
@@ -132,6 +118,7 @@ pub fn acquire_single_instance_or_activate() -> Option<isize> {
         }
         // ERROR_ALREADY_EXISTS = 183
         if GetLastError() == 183 {
+            CloseHandle(h);
             let cls = to_wide_null(TRAY_HOST_CLASS);
             let existing = FindWindowW(cls.as_ptr(), null());
             if !existing.is_null() {
@@ -139,7 +126,7 @@ pub fn acquire_single_instance_or_activate() -> Option<isize> {
             }
             return None;
         }
-        Some(h as isize)
+        Some(SingleInstanceGuard { handle: h })
     }
 }
 
@@ -1388,6 +1375,9 @@ impl EngineState {
 
     fn publish_status(&self) {
         if let Ok(mut st) = self.status.lock() {
+            let env = detect_os_environment();
+            st.capabilities = capabilities_for_env(&env);
+            st.os_env = env;
             st.monitors = self.monitors.clone();
             st.active_overlay_count = self.overlays.len();
             st.desktop_detected = self.desktop.defview_host != 0;

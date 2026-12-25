@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.5.0 (2026-12-25)
+
+* 跨平台架构重构：将 `windows-sys` 迁移至 `[target.'cfg(windows)'.dependencies]`，拆出统一 `src/platform/` 抽象层（`mod.rs` / `windows.rs` / `macos.rs` / `linux.rs`）与跨平台能力矩阵 `PlatformCapabilities`。
+* 新增 macOS 后端（`CoreGraphics` 多屏探测、`AppKit` `NSWindowSharingNone` 反录屏控制台、`.app` Bundle 名称与图标解析、实时 PNG 联动）与 Linux 后端（X11 / Wayland 会话探测、`xrandr` 多屏解析、Freedesktop `.desktop` 本地化名称与图标主题查找、实时 PNG 联动）。
+* 将图标与字体系统升级为全平台自动发现（Windows 微软雅黑 / macOS PingFang & Hiragino / Linux NotoSansCJK & WenQuanYi），并保留 Windows 原生 48×48 `SHGetStockIconInfo` / `OFN_NODEREFERENCELINKS` 完整体验。
+
 ## v0.4.5 (2026-12-25)
 
 * 根治高发跨线程死锁无响应（`AppHangB1 / Cross-thread;Deadlock`）：彻底移除后台引擎线程对 UI 主窗口的同步 `ShowWindow` / `SetWindowDisplayAffinity` / `SetForegroundWindow` 跨线程调用，改为纯异步 `ShowWindowAsync` + 消息通道交由 UI 线程自身处理；托盘「彻底退出」优先清理叠加层并立即结束引擎消息循环，消除与 `on_exit -> shutdown` 的互等死锁。

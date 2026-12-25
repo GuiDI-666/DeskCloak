@@ -2,7 +2,7 @@ use crate::model::{
     AppConfig, BackgroundConfig, BackgroundKind, BuiltinIcon, DesktopIconGrid, DesktopItem,
     IconSource, ItemKind, LocalViewMode, ScenePreset, UiTheme, WallpaperFit,
 };
-use crate::overlay::{
+use crate::platform::{
     apply_window_titlebar_theme, bring_editor_to_foreground_on_ui_thread,
     capture_monitor_as_recorder, capture_window_rgba, find_editor_hwnd, is_window_visible,
     set_window_capture_excluded, MonitorInfo, OverlayEngineHandle, TrayEvent,
@@ -13,7 +13,7 @@ use crate::widgets::{
     primary_button, secondary_button, segmented_control, toggle_switch, tool_tile_button, Icon,
     ThemePalette,
 };
-use crate::win_icon::{
+use crate::icons::{
     extract_file_icon_rgba, pick_shortcut_or_program_file, resolve_desktop_display_name,
 };
 use egui::{

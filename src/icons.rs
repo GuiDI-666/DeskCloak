@@ -1,26 +1,35 @@
 use crate::model::BuiltinIcon;
-use std::ffi::c_void;
+use crate::platform::{parse_linux_desktop_entry, parse_macos_info_plist};
 use std::path::{Path, PathBuf};
-use std::ptr::{null, null_mut};
 use tiny_skia::{
     Color, FillRule, GradientStop, LinearGradient, Paint, PathBuilder, Pixmap, Point,
     PremultipliedColorU8, Rect, SpreadMode, Stroke, Transform,
 };
+
+#[cfg(target_os = "windows")]
+use std::ffi::c_void;
+#[cfg(target_os = "windows")]
+use std::ptr::{null, null_mut};
+#[cfg(target_os = "windows")]
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
 };
+#[cfg(target_os = "windows")]
 use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+#[cfg(target_os = "windows")]
 use windows_sys::Win32::UI::Shell::{
     SHGetFileInfoW, SHGetStockIconInfo, SHFILEINFOW, SHGFI_DISPLAYNAME, SHGFI_ICON,
     SHGFI_LARGEICON, SHGFI_SYSICONINDEX, SHGSI_ICON, SHGSI_LARGEICON, SHGSI_SYSICONINDEX,
     SHSTOCKICONINFO, SIID_APPLICATION, SIID_DESKTOPPC, SIID_DOCASSOC, SIID_DOCNOASSOC,
     SIID_FOLDER, SIID_RECYCLER, SIID_VIDEOFILES, SIID_WORLD,
 };
+#[cfg(target_os = "windows")]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateIconIndirect, DestroyIcon, GetIconInfo, HICON, ICONINFO,
 };
 
+#[cfg(target_os = "windows")]
 pub fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -29,6 +38,7 @@ pub fn to_wide_null(s: &str) -> Vec<u16> {
 // 原生 Win32 文件选择框（OFN_NODEREFERENCELINKS）：选 .lnk 绝不解引用为目标 .exe！
 // =========================================================================
 
+#[cfg(target_os = "windows")]
 #[repr(C)]
 struct OpenFileNameW {
     l_struct_size: u32,
@@ -56,6 +66,7 @@ struct OpenFileNameW {
     flags_ex: u32,
 }
 
+#[cfg(target_os = "windows")]
 #[link(name = "comdlg32")]
 extern "system" {
     fn GetOpenFileNameW(lpofn: *mut OpenFileNameW) -> i32;
@@ -63,6 +74,7 @@ extern "system" {
 
 /// 打开原生 Win32 文件选择器，关闭快捷方式自动解引用（OFN_NODEREFERENCELINKS），
 /// 默认直接打开用户真实桌面目录，选 .lnk 返回 .lnk 本身路径从而 100% 保留桌面实际名称和图标！
+#[cfg(target_os = "windows")]
 pub fn pick_shortcut_or_program_file(owner_hwnd: isize) -> Option<PathBuf> {
     const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
     const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
@@ -125,10 +137,25 @@ pub fn pick_shortcut_or_program_file(owner_hwnd: isize) -> Option<PathBuf> {
     None
 }
 
+#[cfg(not(target_os = "windows"))]
+pub fn pick_shortcut_or_program_file(_owner_hwnd: isize) -> Option<PathBuf> {
+    let mut dlg = rfd::FileDialog::new()
+        .set_title("选择应用快捷方式 (.app / .desktop) 或图片图标")
+        .add_filter(
+            "快捷方式、应用与图片",
+            &["app", "desktop", "png", "jpg", "jpeg", "webp", "ico", "bmp"],
+        );
+    if let Some(desktop) = dirs::desktop_dir() {
+        dlg = dlg.set_directory(desktop);
+    }
+    dlg.pick_file()
+}
+
 // =========================================================================
 // SHGetImageList (48×48 SHIL_EXTRALARGE) 高清原生系统图标提取
 // =========================================================================
 
+#[cfg(target_os = "windows")]
 #[repr(C)]
 struct Guid {
     data1: u32,
@@ -138,6 +165,7 @@ struct Guid {
 }
 
 // IID_IImageList = {46EB5926-582E-4017-9FDF-E8998DAA0950}
+#[cfg(target_os = "windows")]
 const IID_IIMAGELIST: Guid = Guid {
     data1: 0x46EB5926,
     data2: 0x582E,
@@ -145,12 +173,14 @@ const IID_IIMAGELIST: Guid = Guid {
     data4: [0x9F, 0xDF, 0xE8, 0x99, 0x8D, 0xAA, 0x09, 0x50],
 };
 
+#[cfg(target_os = "windows")]
 #[link(name = "shell32")]
 extern "system" {
     fn SHGetImageList(i_image_list: i32, riid: *const Guid, ppv_obj: *mut *mut c_void) -> i32;
 }
 
 /// 通过系统 IImageList (SHIL_EXTRALARGE = 48x48) 按 sys_icon_index 提取真·Windows 11 高清 HICON
+#[cfg(target_os = "windows")]
 unsafe fn get_extralarge_hicon_by_index(sys_index: i32) -> HICON {
     if sys_index < 0 {
         return null_mut();
@@ -206,8 +236,8 @@ pub fn resolve_desktop_display_name(path: &str, shell_display_name: Option<&str>
         .map(ToString::to_string)
         .unwrap_or_else(|| stem.clone());
 
-    if ext == "lnk" || ext == "url" {
-        // 如果 Windows 设置了“显示已知文件扩展名”，shell_display_name 末尾可能带 .lnk/.url，需剥离
+    if ext == "lnk" || ext == "url" || ext == "desktop" || ext == "app" {
+        // 如果系统显示了扩展名，剥离 .lnk/.url/.desktop/.app 后缀，保留真实桌面名称
         let stripped = strip_ext_case_insensitive(&raw, &format!(".{ext}"));
         if stripped.is_empty() {
             stem
@@ -254,6 +284,111 @@ pub fn extract_file_icon_rgba(path: &str) -> Option<(u32, u32, Vec<u8>, String)>
         }
     }
 
+    // Linux Freedesktop .desktop 快捷方式：全平台可读 Name[zh_CN] 与 Icon 图标
+    if ext == "desktop" {
+        if let Ok(content) = std::fs::read_to_string(p) {
+            let (name_opt, icon_opt) = parse_linux_desktop_entry(&content);
+            let display = resolve_desktop_display_name(path, name_opt.as_deref());
+            if let Some(icon_ref) = icon_opt {
+                if let Some((w, h, rgba)) = resolve_unix_icon_rgba(&icon_ref) {
+                    return Some((w, h, rgba, display));
+                }
+            }
+            let pm = render_fallback_vector_icon(BuiltinIcon::Code, 48);
+            return Some((pm.width(), pm.height(), pixmap_to_straight_rgba(&pm), display));
+        }
+    }
+
+    // macOS .app 应用包：解析 Contents/Info.plist 的 CFBundleDisplayName 与资源图标
+    if ext == "app" {
+        let plist_path = p.join("Contents").join("Info.plist");
+        if let Ok(xml) = std::fs::read_to_string(&plist_path) {
+            let (name_opt, icon_opt) = parse_macos_info_plist(&xml);
+            let display = resolve_desktop_display_name(path, name_opt.as_deref());
+            if let Some(icon_name) = icon_opt {
+                let res_dir = p.join("Contents").join("Resources");
+                for cand in [
+                    res_dir.join(&icon_name),
+                    res_dir.join(format!("{icon_name}.png")),
+                ] {
+                    if cand.exists() {
+                        if let Ok(img) = crate::renderer::decode_image_by_magic(&cand.to_string_lossy())
+                        {
+                            let rgba = img.to_rgba8();
+                            let (w, h) = rgba.dimensions();
+                            return Some((w, h, rgba.into_raw(), display));
+                        }
+                    }
+                }
+            }
+            let pm = render_fallback_vector_icon(BuiltinIcon::Code, 48);
+            return Some((pm.width(), pm.height(), pixmap_to_straight_rgba(&pm), display));
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        extract_windows_shell_icon_rgba(path)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let display = resolve_desktop_display_name(path, None);
+        let pm = render_fallback_vector_icon(BuiltinIcon::Document, 48);
+        Some((pm.width(), pm.height(), pixmap_to_straight_rgba(&pm), display))
+    }
+}
+
+fn pixmap_to_straight_rgba(pm: &Pixmap) -> Vec<u8> {
+    let mut out = vec![0u8; (pm.width() * pm.height() * 4) as usize];
+    for (i, px) in pm.pixels().iter().enumerate() {
+        let a = px.alpha();
+        if a == 0 {
+            continue;
+        }
+        let c = px.demultiply();
+        out[i * 4] = c.red();
+        out[i * 4 + 1] = c.green();
+        out[i * 4 + 2] = c.blue();
+        out[i * 4 + 3] = a;
+    }
+    out
+}
+
+fn resolve_unix_icon_rgba(icon_ref: &str) -> Option<(u32, u32, Vec<u8>)> {
+    let direct = Path::new(icon_ref);
+    if direct.is_absolute() && direct.exists() {
+        if let Ok(img) = crate::renderer::decode_image_by_magic(icon_ref) {
+            let rgba = img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            return Some((w, h, rgba.into_raw()));
+        }
+    }
+    let mut search_dirs: Vec<PathBuf> = vec![
+        PathBuf::from("/usr/share/pixmaps"),
+        PathBuf::from("/usr/share/icons/hicolor/64x64/apps"),
+        PathBuf::from("/usr/share/icons/hicolor/48x48/apps"),
+        PathBuf::from("/usr/share/icons/hicolor/128x128/apps"),
+        PathBuf::from("/usr/share/icons/hicolor/256x256/apps"),
+    ];
+    if let Some(data_dir) = dirs::data_local_dir() {
+        search_dirs.push(data_dir.join("icons/hicolor/64x64/apps"));
+        search_dirs.push(data_dir.join("icons/hicolor/48x48/apps"));
+    }
+    for dir in search_dirs {
+        let cand = dir.join(format!("{icon_ref}.png"));
+        if cand.exists() {
+            if let Ok(img) = crate::renderer::decode_image_by_magic(&cand.to_string_lossy()) {
+                let rgba = img.to_rgba8();
+                let (w, h) = rgba.dimensions();
+                return Some((w, h, rgba.into_raw()));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn extract_windows_shell_icon_rgba(path: &str) -> Option<(u32, u32, Vec<u8>, String)> {
     unsafe {
         let _ = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
         let wide = to_wide_null(path);
@@ -316,6 +451,7 @@ pub fn extract_file_icon_rgba(path: &str) -> Option<(u32, u32, Vec<u8>, String)>
 }
 
 /// 直接提取 Windows 11 系统原生高清内置图标（与真实桌面的此电脑/回收站/文件夹等 100% 一致！）
+#[cfg(target_os = "windows")]
 fn extract_native_windows_builtin_rgba(icon: BuiltinIcon) -> Option<(u32, u32, Vec<u8>)> {
     // 对浏览器、记事本、终端优先尝试提取系统真实程序图标，使视觉 100% 原生
     let exe_candidates: &[&str] = match icon {
@@ -381,6 +517,7 @@ fn extract_native_windows_builtin_rgba(icon: BuiltinIcon) -> Option<(u32, u32, V
     None
 }
 
+#[cfg(target_os = "windows")]
 unsafe fn hicon_to_rgba(hicon: HICON) -> Option<(u32, u32, Vec<u8>)> {
     let mut info: ICONINFO = std::mem::zeroed();
     if GetIconInfo(hicon, &mut info) == 0 {
@@ -485,6 +622,7 @@ unsafe fn hicon_to_rgba(hicon: HICON) -> Option<(u32, u32, Vec<u8>)> {
     res
 }
 
+#[cfg(target_os = "windows")]
 fn rgba_to_premul_pixmap(w: u32, h: u32, rgba: &[u8]) -> Option<Pixmap> {
     let mut pm = Pixmap::new(w, h)?;
     let pixels = pm.pixels_mut();
@@ -503,8 +641,9 @@ fn rgba_to_premul_pixmap(w: u32, h: u32, rgba: &[u8]) -> Option<Pixmap> {
     Some(pm)
 }
 
-/// 获取内置预置假桌面图标：优先 100% 原生 Windows 11 系统高清图标，不可用时回退自绘矢量图标
+/// 获取内置预置假桌面图标：Windows 优先 100% 原生系统高清图标，其他平台使用高清矢量图标
 pub fn render_builtin_icon(icon: BuiltinIcon, size: u32) -> Pixmap {
+    #[cfg(target_os = "windows")]
     if let Some((w, h, rgba)) = extract_native_windows_builtin_rgba(icon) {
         if let Some(pm) = rgba_to_premul_pixmap(w, h, &rgba) {
             return pm;
@@ -579,6 +718,7 @@ fn render_fallback_vector_icon(icon: BuiltinIcon, size: u32) -> Pixmap {
 }
 
 /// 生成托盘/应用图标 HICON（active=true 翡翠绿盾标，active=false 冷静灰盾标）
+#[cfg(target_os = "windows")]
 pub fn create_tray_hicon(active: bool) -> HICON {
     let sz = 32u32;
     let mut pm = Pixmap::new(sz, sz).unwrap();
@@ -787,6 +927,7 @@ pub fn encode_app_ico_bytes(sizes: &[u32]) -> Vec<u8> {
     out
 }
 
+#[cfg(target_os = "windows")]
 fn pixmap_to_hicon(pm: &Pixmap) -> HICON {
     use windows_sys::Win32::Graphics::Gdi::{CreateBitmap, CreateDIBSection};
     let w = pm.width() as i32;
@@ -862,6 +1003,7 @@ pub fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "windows")]
     #[test]
     fn test_native_windows_builtin_icons_extract_48px() {
         for icon in [
@@ -898,6 +1040,14 @@ mod tests {
         assert_eq!(
             resolve_desktop_display_name(r"C:\Tools\OBS.exe", Some("OBS.exe")),
             "OBS"
+        );
+        assert_eq!(
+            resolve_desktop_display_name("/Applications/WeChat.app", Some("微信.app")),
+            "微信"
+        );
+        assert_eq!(
+            resolve_desktop_display_name("/home/user/Desktop/code.desktop", Some("VS Code.desktop")),
+            "VS Code"
         );
     }
 

@@ -1,13 +1,13 @@
 [package]
 name = "deskcloak"
-version = "0.4.5"
+version = "0.5.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/GuiDI-666/DeskCloak"
 homepage = "https://github.com/GuiDI-666/DeskCloak"
-keywords = ["windows", "screen-recording", "obs", "desktop", "privacy"]
-categories = ["gui", "multimedia", "os::windows-apis"]
-description = "Dual-view stealth fake desktop for screen recording (OBS/meetings) without affecting real desktop interaction"
+keywords = ["windows", "macos", "linux", "screen-recording", "obs"]
+categories = ["gui", "multimedia", "os"]
+description = "Cross-platform stealth fake desktop for screen recording (OBS/meetings) with native Windows dual-view DWM stealth"
 
 [[bin]]
 name = "DeskCloak"
@@ -25,7 +25,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 rfd = "0.15"
 dirs = "6"
 
-[dependencies.windows-sys]
+[target.'cfg(windows)'.dependencies.windows-sys]
 version = "0.59"
 features = [
     "Win32_Foundation",
