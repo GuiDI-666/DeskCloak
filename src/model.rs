@@ -525,12 +525,22 @@ pub struct AppConfig {
     /// 画布拖拽时是否开启网格对齐
     #[serde(default = "default_true")]
     pub snap_to_grid: bool,
+    /// 是否启用全局快捷键（Ctrl+Alt+Shift+D 开关隐身，Ctrl+Alt+Shift+N 轮切方案）
+    #[serde(default = "default_true")]
+    pub global_hotkeys_enabled: bool,
+    /// 是否同步将假桌面渲染导出为 live_fake_desktop.png（供 OBS 图像源跨平台联动）
+    #[serde(default = "default_sync_live_png")]
+    pub sync_live_png: bool,
     /// 被用户关闭护航的显示器设备名黑名单（为空表示全部显示器启用，关闭全部屏幕也不会反向全开）
     #[serde(default)]
     pub disabled_monitors: Vec<String>,
     pub active_scene_id: String,
     pub next_item_id: u64,
     pub scenes: Vec<ScenePreset>,
+}
+
+fn default_sync_live_png() -> bool {
+    !cfg!(target_os = "windows")
 }
 
 impl Default for AppConfig {
@@ -543,6 +553,8 @@ impl Default for AppConfig {
             local_view_mode: LocalViewMode::FullRealDesktop,
             exclude_editor_from_capture: true,
             snap_to_grid: true,
+            global_hotkeys_enabled: true,
+            sync_live_png: default_sync_live_png(),
             disabled_monitors: Vec::new(),
             active_scene_id,
             next_item_id: 100,
@@ -578,6 +590,22 @@ impl AppConfig {
         } else {
             false
         }
+    }
+
+    /// 轮切至下一套方案并返回新的方案 ID（用于全局快捷键盲操）
+    pub fn cycle_next_scene(&mut self) -> Option<String> {
+        if self.scenes.len() <= 1 {
+            return None;
+        }
+        let cur_idx = self
+            .scenes
+            .iter()
+            .position(|s| s.id == self.active_scene_id)
+            .unwrap_or(0);
+        let next_idx = (cur_idx + 1) % self.scenes.len();
+        let next_id = self.scenes[next_idx].id.clone();
+        self.active_scene_id = next_id.clone();
+        Some(next_id)
     }
 
     pub fn is_monitor_enabled(&self, device_name: &str) -> bool {

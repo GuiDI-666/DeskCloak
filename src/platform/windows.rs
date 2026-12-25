@@ -1,6 +1,6 @@
 use super::{
-    capabilities_for_env, EngineCommand, EngineStatus, MonitorInfo, OsEnvironment, PlatformKind,
-    TrayEvent,
+    capabilities_for_env, classify_windows_version, EngineCommand, EngineStatus, MonitorInfo,
+    OsEnvironment, PlatformCapabilities, PlatformKind, TrayEvent,
 };
 use crate::icons::{create_tray_hicon, to_wide_null};
 use crate::model::{AppConfig, ItemKind, LocalViewMode, ScenePreset};
@@ -9,8 +9,8 @@ use chrono::{Local, Timelike};
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
@@ -28,11 +28,11 @@ use windows_sys::Win32::Graphics::Gdi::{
     ReleaseDC, SelectObject, UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
     HBITMAP, HBRUSH, HDC, HMONITOR, MONITORINFOEXW, PAINTSTRUCT, SRCCOPY,
 };
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
 use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
-use windows_sys::Win32::UI::HiDpi::{
-    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
 };
 use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
@@ -43,17 +43,18 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, DispatchMessageW, EndMenu, EnumWindows, FindWindowExW, FindWindowW,
     GetClassNameW, GetCursorPos, GetMessageW, GetWindow, GetWindowRect, GetWindowThreadProcessId,
     IsWindow, IsWindowVisible, KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SendMessageTimeoutW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
-    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync,
-    TrackPopupMenu, TranslateMessage, EVENT_SYSTEM_FOREGROUND, GWLP_USERDATA, GW_HWNDNEXT,
-    GW_HWNDPREV, HICON, HWND_BOTTOM, LWA_ALPHA, LWA_COLORKEY, MA_NOACTIVATE, MF_CHECKED, MF_POPUP,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SMTO_ABORTIFHUNG, SMTO_NORMAL, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, SW_SHOWMINNOACTIVE,
-    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
-    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINEVENT_OUTOFCONTEXT, WM_APP, WM_CANCELMODE, WM_CLOSE,
-    WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NULL, WM_PAINT,
-    WM_RBUTTONUP, WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    RegisterWindowMessageW, SendMessageTimeoutW, SetForegroundWindow, SetLayeredWindowAttributes,
+    SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    ShowWindowAsync, TrackPopupMenu, TranslateMessage, EVENT_SYSTEM_FOREGROUND, GWLP_USERDATA,
+    GW_HWNDNEXT, GW_HWNDPREV, HICON, HWND_BOTTOM, LWA_ALPHA, LWA_COLORKEY, MA_NOACTIVATE,
+    MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SMTO_ABORTIFHUNG,
+    SMTO_NORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE, SW_SHOW,
+    SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TPM_RETURNCMD, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINEVENT_OUTOFCONTEXT, WM_APP, WM_CANCELMODE,
+    WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_HOTKEY, WM_LBUTTONDBLCLK,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NULL, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const TRAY_HOST_CLASS: &str = "DeskCloak_TrayHostWnd_v1";
@@ -66,6 +67,13 @@ const WM_SHOW_EDITOR_EXTERNAL: u32 = WM_APP + 3;
 
 const TIMER_GUARD_ID: usize = 101;
 const TIMER_CLOCK_ID: usize = 102;
+
+const HOTKEY_TOGGLE_ENABLED: i32 = 1;
+const HOTKEY_NEXT_SCENE: i32 = 2;
+const PBT_APMRESUMESUSPEND: usize = 0x0007;
+const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+
+static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 const CMD_OPEN_UI: u32 = 1001;
 const CMD_TOGGLE_ENABLED: u32 = 1002;
@@ -91,21 +99,100 @@ impl Drop for SingleInstanceGuard {
     }
 }
 
+/// 三级动态加载 DPI 感知，彻底兼容 Windows 7 / 8.1 / 10 (1507–22H2) / Windows 11：
+/// 1. user32!SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2) (Win10 1703+)
+/// 2. shcore!SetProcessDpiAwareness(PROCESS_PER_MONITOR_DPI_AWARE) (Win8.1 / Win10 1507–1607)
+/// 3. user32!SetProcessDPIAware() (Win7 / Vista 兜底)
 pub fn init_process_dpi_awareness() {
     unsafe {
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let user32_name = to_wide_null("user32.dll");
+        let user32 = GetModuleHandleW(user32_name.as_ptr());
+        if !user32.is_null() {
+            if let Some(p) = GetProcAddress(user32, c"SetProcessDpiAwarenessContext".as_ptr().cast())
+            {
+                let func: unsafe extern "system" fn(isize) -> BOOL = std::mem::transmute(p);
+                // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+                if func(-4) != 0 {
+                    return;
+                }
+            }
+        }
+        let shcore_name = to_wide_null("shcore.dll");
+        let shcore = LoadLibraryW(shcore_name.as_ptr());
+        if !shcore.is_null() {
+            if let Some(p) = GetProcAddress(shcore, c"SetProcessDpiAwareness".as_ptr().cast()) {
+                let func: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(p);
+                // PROCESS_PER_MONITOR_DPI_AWARE = 2
+                if func(2) == 0 {
+                    return;
+                }
+            }
+        }
+        if !user32.is_null() {
+            if let Some(p) = GetProcAddress(user32, c"SetProcessDPIAware".as_ptr().cast()) {
+                let func: unsafe extern "system" fn() -> BOOL = std::mem::transmute(p);
+                let _ = func();
+            }
+        }
     }
 }
 
-pub fn detect_os_environment() -> OsEnvironment {
-    OsEnvironment {
-        platform: PlatformKind::Windows,
-        os_name: "Windows 10/11".into(),
-        os_version: "10.0".into(),
-        windows_build: Some(19041),
-        linux_session: None,
-        desktop_env: "Windows Shell (DWM)".into(),
+#[repr(C)]
+struct RtlOsVersionInfoW {
+    dw_os_version_info_size: u32,
+    dw_major_version: u32,
+    dw_minor_version: u32,
+    dw_build_number: u32,
+    dw_platform_id: u32,
+    sz_csd_version: [u16; 128],
+}
+
+fn query_real_windows_version() -> (u32, u32, u32) {
+    unsafe {
+        let ntdll_name = to_wide_null("ntdll.dll");
+        let ntdll = GetModuleHandleW(ntdll_name.as_ptr());
+        if !ntdll.is_null() {
+            if let Some(p) = GetProcAddress(ntdll, c"RtlGetVersion".as_ptr().cast()) {
+                let func: unsafe extern "system" fn(*mut RtlOsVersionInfoW) -> i32 =
+                    std::mem::transmute(p);
+                let mut info: RtlOsVersionInfoW = std::mem::zeroed();
+                info.dw_os_version_info_size = std::mem::size_of::<RtlOsVersionInfoW>() as u32;
+                if func(&mut info) == 0 && info.dw_build_number > 0 {
+                    return (
+                        info.dw_major_version,
+                        info.dw_minor_version,
+                        info.dw_build_number,
+                    );
+                }
+            }
+        }
     }
+    (10, 0, 19041)
+}
+
+pub fn detect_os_environment() -> OsEnvironment {
+    static CACHED: OnceLock<OsEnvironment> = OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let (major, minor, build) = query_real_windows_version();
+            let (os_name, os_version) = classify_windows_version(major, minor, build);
+            let desktop_env = if build >= 26100 {
+                "Windows 11 24H2+ Raised Shell (DWM)"
+            } else if build >= 22000 {
+                "Windows 11 Shell (DWM)"
+            } else {
+                "Windows 10 Shell (DWM)"
+            };
+            OsEnvironment {
+                platform: PlatformKind::Windows,
+                os_name,
+                os_version,
+                windows_build: Some(build),
+                linux_session: None,
+                desktop_env: desktop_env.into(),
+            }
+        })
+        .clone()
 }
 
 /// 单实例检测：如果已有 DeskCloak 实例运行，自动唤起它的编辑器窗口并返回 None
@@ -132,10 +219,15 @@ pub fn acquire_single_instance_or_activate() -> Option<SingleInstanceGuard> {
 
 /// 对外部控制台窗口设置/取消反录屏（WDA_EXCLUDEFROMCAPTURE）
 ///
-/// Windows 11 DWM 在窗口经过 `SW_HIDE -> SW_SHOW`（如隐藏到托盘后再重开）时，
-/// 虽仍报告 `0x11`，但内部合成器会退化为纯黑矩形；先原子清零再立刻重设可彻底消除黑屏窗口。
+/// - 低于 Windows 10 Build 19041（2004）不支持无黑框排除，直接返回 false 避免退化成黑框；
+/// - Windows 11 DWM 在窗口经过 `SW_HIDE -> SW_SHOW` 后会退化为黑屏矩形，
+///   开启时先原子清零 `WDA_NONE` 再立刻重设 `WDA_EXCLUDEFROMCAPTURE` 可彻底消除。
 pub fn set_window_capture_excluded(hwnd: isize, excluded: bool) -> bool {
     if hwnd == 0 {
+        return false;
+    }
+    let build = detect_os_environment().windows_build.unwrap_or(19041);
+    if excluded && build < 19041 {
         return false;
     }
     unsafe {
@@ -157,42 +249,56 @@ pub fn is_window_visible(hwnd: isize) -> bool {
     unsafe { IsWindowVisible(hwnd as HWND) != 0 }
 }
 
-/// 按浅色/深色主题动态同步 Windows 11 原生标题栏外观与底色，彻底消除割裂感
+/// 按 Windows 系统版本分级同步原生标题栏深浅色与边框：
+/// - Win10 1903/1909 (Build 18362–18363): DWM 属性 19
+/// - Win10 2004+ (Build 19041–21999): DWM 属性 20
+/// - Win11 (Build 22000+): DWM 属性 20 + 边框(34) / 标题底色(35) / 标题文字色(36)
 pub fn apply_window_titlebar_theme(hwnd: isize, dark: bool) {
     if hwnd == 0 {
+        return;
+    }
+    let build = detect_os_environment().windows_build.unwrap_or(22000);
+    if build < 18362 {
         return;
     }
     unsafe {
         let h = hwnd as HWND;
         let dark_flag: i32 = if dark { 1 } else { 0 };
+        let dark_attr: u32 = if build >= 19041 {
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32
+        } else {
+            19
+        };
         let _ = DwmSetWindowAttribute(
             h,
-            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            dark_attr,
             &dark_flag as *const _ as *const c_void,
             std::mem::size_of::<i32>() as u32,
         );
-        // COLORREF (0x00BBGGRR): 深色 #0F0F10，浅色 #F4F5F7
-        let caption_color: u32 = if dark { 0x00100F0F } else { 0x00F7F5F4 };
-        let _ = DwmSetWindowAttribute(
-            h,
-            35,
-            &caption_color as *const _ as *const c_void,
-            std::mem::size_of::<u32>() as u32,
-        );
-        let text_color: u32 = if dark { 0x00C8C8D0 } else { 0x0037291F };
-        let _ = DwmSetWindowAttribute(
-            h,
-            36,
-            &text_color as *const _ as *const c_void,
-            std::mem::size_of::<u32>() as u32,
-        );
-        let border_color: u32 = if dark { 0x002B2626 } else { 0x00DCE0E8 };
-        let _ = DwmSetWindowAttribute(
-            h,
-            34,
-            &border_color as *const _ as *const c_void,
-            std::mem::size_of::<u32>() as u32,
-        );
+        if build >= 22000 {
+            // COLORREF (0x00BBGGRR): 深色 #0F0F10，浅色 #F4F5F7
+            let caption_color: u32 = if dark { 0x00100F0F } else { 0x00F7F5F4 };
+            let _ = DwmSetWindowAttribute(
+                h,
+                35,
+                &caption_color as *const _ as *const c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+            let text_color: u32 = if dark { 0x00C8C8D0 } else { 0x0037291F };
+            let _ = DwmSetWindowAttribute(
+                h,
+                36,
+                &text_color as *const _ as *const c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+            let border_color: u32 = if dark { 0x002B2626 } else { 0x00DCE0E8 };
+            let _ = DwmSetWindowAttribute(
+                h,
+                34,
+                &border_color as *const _ as *const c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
     }
 }
 
@@ -599,11 +705,24 @@ impl Drop for OverlayEngineHandle {
 // =========================================================================
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum DesktopTopology {
+    #[default]
+    SingleProgman,
+    /// Win10 / Win11 21H2–23H2 传统顶层双 WorkerW 拆分
+    SplitTopLevelWorkerW,
+    /// Win11 24H2 (Build 26100+) Raised Desktop：Progman 同时承载 SHELLDLL_DefView 与子级壁纸 WorkerW
+    Win11RaisedProgmanChildWorkerW,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
 struct DesktopHandles {
     /// 承载 SHELLDLL_DefView（真实桌面图标）的顶层窗口（WorkerW 或 Progman）
     defview_host: isize,
-    /// 承载壁纸的独立 WorkerW（Win10/Win11 拆分层存在时非 0；未拆分时壁纸在 defview_host 内）
+    /// 承载壁纸的独立顶层 WorkerW（仅 SplitTopLevelWorkerW 拓扑下作为独立 DWM 源注册）
     workerw_bg: isize,
+    /// Win11 24H2 下位于 Progman 内部的子壁纸 WorkerW（仅用于状态识别，不可直接作 DWM 源）
+    child_workerw_bg: isize,
+    topology: DesktopTopology,
     /// 原生桌面图标网格像素间距 (cx, cy)
     icon_grid_px: (i32, i32),
     /// 桌面窗口整体虚拟屏幕坐标起点
@@ -715,11 +834,14 @@ impl MonitorOverlay {
 
 struct EngineState {
     config: AppConfig,
+    os_env: OsEnvironment,
+    capabilities: PlatformCapabilities,
     renderer: DesktopRenderer,
     host_hwnd: HWND,
     tray_icon_active: HICON,
     tray_icon_paused: HICON,
     tray_added: bool,
+    hotkeys_registered: bool,
     desktop: DesktopHandles,
     monitors: Vec<MonitorInfo>,
     overlays: Vec<MonitorOverlay>,
@@ -734,6 +856,7 @@ struct EngineState {
     last_clock_sec: u32,
     last_clock_min: u32,
     last_rendered_scene: Option<ScenePreset>,
+    live_png_path: Option<String>,
 }
 
 struct TrayMenuSnapshot {
@@ -798,6 +921,12 @@ fn run_engine_thread(
         }
         host_hwnd_out.store(host_hwnd as isize, Ordering::SeqCst);
 
+        // 注册 TaskbarCreated 广播消息：explorer.exe 重启后自动复活托盘图标与桌面绑定
+        let tb_msg = RegisterWindowMessageW(to_wide_null("TaskbarCreated").as_ptr());
+        WM_TASKBAR_CREATED.store(tb_msg, Ordering::SeqCst);
+
+        let os_env = detect_os_environment();
+        let capabilities = capabilities_for_env(&os_env);
         let tray_icon_active = create_tray_hicon(true);
         let tray_icon_paused = create_tray_hicon(false);
         let monitors = enumerate_monitors();
@@ -805,11 +934,14 @@ fn run_engine_thread(
 
         let mut init_state = EngineState {
             config: initial_config,
+            os_env,
+            capabilities,
             renderer: DesktopRenderer::new(shared_font),
             host_hwnd,
             tray_icon_active,
             tray_icon_paused,
             tray_added: false,
+            hotkeys_registered: false,
             desktop,
             monitors,
             overlays: Vec::new(),
@@ -824,9 +956,11 @@ fn run_engine_thread(
             last_clock_sec: 99,
             last_clock_min: 99,
             last_rendered_scene: None,
+            live_png_path: None,
         };
 
         init_state.setup_tray();
+        init_state.sync_hotkeys();
         init_state.sync_overlays(true);
 
         ENGINE_STATE.with(|slot| *slot.borrow_mut() = Some(init_state));
@@ -868,6 +1002,7 @@ fn run_engine_thread(
         IN_MODAL_MENU.with(|flag| flag.set(false));
         let final_state = ENGINE_STATE.with(|slot| slot.borrow_mut().take());
         if let Some(mut state) = final_state {
+            state.unregister_hotkeys();
             state.destroy_all_overlays();
             state.remove_tray();
             if !state.tray_icon_active.is_null() {
@@ -979,12 +1114,90 @@ impl EngineState {
         self.last_rendered_scene = None;
     }
 
+    unsafe fn sync_hotkeys(&mut self) {
+        let want = self.config.global_hotkeys_enabled;
+        if want == self.hotkeys_registered {
+            return;
+        }
+        if want {
+            let mods = MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT;
+            // Ctrl+Alt+Shift+D (0x44) 切换隐身；Ctrl+Alt+Shift+N (0x4E) 轮切方案
+            let ok1 = RegisterHotKey(self.host_hwnd, HOTKEY_TOGGLE_ENABLED, mods, 0x44) != 0;
+            let ok2 = RegisterHotKey(self.host_hwnd, HOTKEY_NEXT_SCENE, mods, 0x4E) != 0;
+            self.hotkeys_registered = ok1 || ok2;
+        } else {
+            self.unregister_hotkeys();
+        }
+    }
+
+    unsafe fn unregister_hotkeys(&mut self) {
+        if self.hotkeys_registered {
+            let _ = UnregisterHotKey(self.host_hwnd, HOTKEY_TOGGLE_ENABLED);
+            let _ = UnregisterHotKey(self.host_hwnd, HOTKEY_NEXT_SCENE);
+            self.hotkeys_registered = false;
+        }
+    }
+
+    unsafe fn handle_hotkey(&mut self, hotkey_id: i32) {
+        match hotkey_id {
+            HOTKEY_TOGGLE_ENABLED => {
+                self.config.enabled = !self.config.enabled;
+                let _ = self.config.save();
+                self.sync_overlays(false);
+                self.send_tray_event(TrayEvent::SetEnabled(self.config.enabled));
+            }
+            HOTKEY_NEXT_SCENE => {
+                if let Some(next_id) = self.config.cycle_next_scene() {
+                    let _ = self.config.save();
+                    self.sync_overlays(true);
+                    self.send_tray_event(TrayEvent::SwitchScene(next_id));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn export_live_png(&mut self, scene: &ScenePreset) {
+        let (w, h) = self
+            .monitors
+            .first()
+            .map(|m| (m.width.clamp(640, 3840) as u32, m.height.clamp(360, 2160) as u32))
+            .unwrap_or((1920, 1080));
+        let pm = self.renderer.render_scene(scene, w, h);
+        let rgba = DesktopRenderer::pixmap_to_rgba(&pm);
+        let out_path = AppConfig::config_dir().join("live_fake_desktop.png");
+        let _ = std::fs::create_dir_all(AppConfig::config_dir());
+        if let Some(img) = image::RgbaImage::from_raw(w, h, rgba) {
+            let tmp = out_path.with_extension("png.tmp");
+            if img.save(&tmp).is_ok() && std::fs::rename(&tmp, &out_path).is_err() {
+                let _ = img.save(&out_path);
+                let _ = std::fs::remove_file(&tmp);
+            }
+            self.live_png_path = Some(out_path.to_string_lossy().to_string());
+        }
+    }
+
     unsafe fn sync_overlays(&mut self, force_redraw: bool) {
         self.setup_tray();
+        self.sync_hotkeys();
         self.monitors = enumerate_monitors();
         let new_desktop = find_desktop_handles(true, self.desktop.icon_grid_px);
         let desktop_changed = new_desktop != self.desktop;
         self.desktop = new_desktop;
+
+        // 老版 Windows 10 (< Build 19041) 不支持 WDA_EXCLUDEFROMCAPTURE，安全降级为实时 PNG 联动，绝不挂出黑屏墙
+        if !self.capabilities.native_dual_view_stealth {
+            self.destroy_all_overlays();
+            if self.config.enabled {
+                let sc = self.config.active_scene().clone();
+                if force_redraw || self.last_rendered_scene.as_ref() != Some(&sc) {
+                    self.export_live_png(&sc);
+                    self.last_rendered_scene = Some(sc);
+                }
+            }
+            self.publish_status();
+            return;
+        }
 
         if !self.config.enabled || self.desktop.defview_host == 0 {
             self.destroy_all_overlays();
@@ -1038,6 +1251,9 @@ impl EngineState {
 
         if force_redraw || topo_mismatch || scene_changed {
             self.redraw_all_fake_desktops(&active_scene);
+            if self.config.sync_live_png {
+                self.export_live_png(&active_scene);
+            }
             self.last_rendered_scene = Some(active_scene);
         }
 
@@ -1375,22 +1591,37 @@ impl EngineState {
 
     fn publish_status(&self) {
         if let Ok(mut st) = self.status.lock() {
-            let env = detect_os_environment();
-            st.capabilities = capabilities_for_env(&env);
-            st.os_env = env;
+            st.os_env = self.os_env.clone();
+            st.capabilities = self.capabilities.clone();
             st.monitors = self.monitors.clone();
             st.active_overlay_count = self.overlays.len();
             st.desktop_detected = self.desktop.defview_host != 0;
             st.desktop_icon_grid_px = self.desktop.icon_grid_px;
-            st.desktop_desc = if self.desktop.defview_host == 0 {
-                "未检测到 Windows 桌面图标宿主窗口".into()
-            } else if self.desktop.workerw_bg != 0 {
+            st.live_png_path = self.live_png_path.clone();
+            st.hotkeys_registered = self.hotkeys_registered;
+            st.desktop_desc = if !self.capabilities.native_dual_view_stealth {
                 format!(
-                    "已锁定双层桌面（壁纸 0x{:X} + 图标 0x{:X}）",
-                    self.desktop.workerw_bg as usize, self.desktop.defview_host as usize
+                    "{} · 兼容降级模式（不支持 WDA 反录屏，建议使用独立投影/PNG 联动）",
+                    self.os_env.os_name
                 )
+            } else if self.desktop.defview_host == 0 {
+                "未检测到 Windows 桌面图标宿主窗口".into()
             } else {
-                format!("已锁定单层融合桌面（0x{:X}）", self.desktop.defview_host as usize)
+                match self.desktop.topology {
+                    DesktopTopology::SplitTopLevelWorkerW => format!(
+                        "已锁定双层桌面（壁纸 0x{:X} + 图标 0x{:X}）",
+                        self.desktop.workerw_bg as usize, self.desktop.defview_host as usize
+                    ),
+                    DesktopTopology::Win11RaisedProgmanChildWorkerW => format!(
+                        "已锁定 Win11 24H2 融合桌面（Progman 0x{:X} + 子壁纸 0x{:X}）",
+                        self.desktop.defview_host as usize,
+                        self.desktop.child_workerw_bg as usize
+                    ),
+                    DesktopTopology::SingleProgman => format!(
+                        "已锁定单层融合桌面（0x{:X}）",
+                        self.desktop.defview_host as usize
+                    ),
+                }
             };
         }
     }
@@ -1564,16 +1795,19 @@ unsafe fn find_desktop_handles(
     struct Search {
         defview_host: HWND,
         workerw_bg: HWND,
+        child_workerw_bg: HWND,
+        topology: DesktopTopology,
     }
     unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let s = &mut *(lparam as *mut Search);
         let cls = get_class_name(hwnd);
         if cls == "WorkerW" || cls == "Progman" {
-            let def = FindWindowExW(hwnd, null_mut(), to_wide_null("SHELLDLL_DefView").as_ptr(), null());
+            let def =
+                FindWindowExW(hwnd, null_mut(), to_wide_null("SHELLDLL_DefView").as_ptr(), null());
             if !def.is_null() {
                 s.defview_host = hwnd;
-                // 若是拆分后的 WorkerW，紧跟其后往往还有一个负责画真实壁纸的可见全屏 WorkerW
                 if cls == "WorkerW" {
+                    // 传统 Win10 / Win11 21H2–23H2 顶层双 WorkerW 拆分
                     let next_w =
                         FindWindowExW(null_mut(), hwnd, to_wide_null("WorkerW").as_ptr(), null());
                     if !next_w.is_null() && IsWindowVisible(next_w) != 0 {
@@ -1583,7 +1817,18 @@ unsafe fn find_desktop_handles(
                         GetWindowRect(next_w, &mut r2);
                         if (r2.right - r2.left) >= (r1.right - r1.left) / 2 {
                             s.workerw_bg = next_w;
+                            s.topology = DesktopTopology::SplitTopLevelWorkerW;
                         }
+                    }
+                } else {
+                    // Win11 24H2 (Build 26100+) Raised Desktop：壁纸 WorkerW 为 Progman 子窗口
+                    let child_w =
+                        FindWindowExW(hwnd, null_mut(), to_wide_null("WorkerW").as_ptr(), null());
+                    if !child_w.is_null() {
+                        s.child_workerw_bg = child_w;
+                        s.topology = DesktopTopology::Win11RaisedProgmanChildWorkerW;
+                    } else {
+                        s.topology = DesktopTopology::SingleProgman;
                     }
                 }
                 return 0;
@@ -1595,12 +1840,22 @@ unsafe fn find_desktop_handles(
     let mut s = Search {
         defview_host: null_mut(),
         workerw_bg: null_mut(),
+        child_workerw_bg: null_mut(),
+        topology: DesktopTopology::SingleProgman,
     };
     EnumWindows(Some(enum_cb), &mut s as *mut _ as LPARAM);
 
     if s.defview_host.is_null() {
         let progman = FindWindowW(to_wide_null("Progman").as_ptr(), null());
         s.defview_host = progman;
+        if !progman.is_null() {
+            let child_w =
+                FindWindowExW(progman, null_mut(), to_wide_null("WorkerW").as_ptr(), null());
+            if !child_w.is_null() {
+                s.child_workerw_bg = child_w;
+                s.topology = DesktopTopology::Win11RaisedProgmanChildWorkerW;
+            }
+        }
     }
 
     let mut rc: RECT = std::mem::zeroed();
@@ -1649,6 +1904,8 @@ unsafe fn find_desktop_handles(
     DesktopHandles {
         defview_host: s.defview_host as isize,
         workerw_bg: s.workerw_bg as isize,
+        child_workerw_bg: s.child_workerw_bg as isize,
+        topology: s.topology,
         icon_grid_px,
         desktop_left: rc.left,
         desktop_top: rc.top,
@@ -1780,7 +2037,62 @@ unsafe extern "system" fn host_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let tb_msg = WM_TASKBAR_CREATED.load(Ordering::SeqCst);
+    if tb_msg != 0 && msg == tb_msg {
+        // explorer.exe 重启广播：立即重建系统托盘图标并重新锁定桌面层
+        ENGINE_STATE.with(|slot| {
+            if let Ok(mut guard) = slot.try_borrow_mut() {
+                if let Some(state) = guard.as_mut() {
+                    state.tray_added = false;
+                    state.destroy_all_overlays();
+                    state.sync_overlays(true);
+                }
+            }
+        });
+        return 0;
+    }
+
     match msg {
+        WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+            if !IN_MODAL_MENU.with(Cell::get) {
+                ENGINE_STATE.with(|slot| {
+                    if let Ok(mut guard) = slot.try_borrow_mut() {
+                        if let Some(state) = guard.as_mut() {
+                            state.sync_overlays(true);
+                        }
+                    }
+                });
+            }
+            0
+        }
+        WM_POWERBROADCAST => {
+            if (wparam == PBT_APMRESUMEAUTOMATIC || wparam == PBT_APMRESUMESUSPEND)
+                && !IN_MODAL_MENU.with(Cell::get)
+            {
+                // 系统休眠/睡眠唤醒后 DWM Thumbnail 可能失效，强制完整重建叠加层
+                ENGINE_STATE.with(|slot| {
+                    if let Ok(mut guard) = slot.try_borrow_mut() {
+                        if let Some(state) = guard.as_mut() {
+                            state.destroy_all_overlays();
+                            state.sync_overlays(true);
+                        }
+                    }
+                });
+            }
+            1
+        }
+        WM_HOTKEY => {
+            if !IN_MODAL_MENU.with(Cell::get) {
+                ENGINE_STATE.with(|slot| {
+                    if let Ok(mut guard) = slot.try_borrow_mut() {
+                        if let Some(state) = guard.as_mut() {
+                            state.handle_hotkey(wparam as i32);
+                        }
+                    }
+                });
+            }
+            0
+        }
         WM_ENGINE_CMD => {
             if IN_MODAL_MENU.with(Cell::get) {
                 let want_quit = ENGINE_STATE.with(|slot| {
@@ -1973,6 +2285,21 @@ unsafe extern "system" fn mirror_wnd_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_windows_os_detection_and_real_build() {
+        let env = detect_os_environment();
+        assert_eq!(env.platform, PlatformKind::Windows);
+        assert!(
+            env.windows_build.unwrap_or(0) >= 10240,
+            "RtlGetVersion must return a real Windows build number, got {:?}",
+            env.windows_build
+        );
+        assert!(env.os_name.contains("Build "));
+        let caps = capabilities_for_env(&env);
+        assert!(caps.standalone_projection_window);
+        assert!(caps.live_png_export_bridge);
+    }
 
     #[test]
     fn test_engine_rapid_start_and_shutdown_never_deadlocks() {

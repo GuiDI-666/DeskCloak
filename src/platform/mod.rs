@@ -231,6 +231,8 @@ pub struct EngineStatus {
     pub capabilities: PlatformCapabilities,
     /// 最近一次同步导出的实时假桌面 PNG 路径（用于 OBS 图像源跨平台联动）
     pub live_png_path: Option<String>,
+    /// 系统全局快捷键是否注册成功
+    pub hotkeys_registered: bool,
 }
 
 impl Default for EngineStatus {
@@ -246,6 +248,7 @@ impl Default for EngineStatus {
             os_env,
             capabilities,
             live_png_path: None,
+            hotkeys_registered: false,
         }
     }
 }
@@ -391,6 +394,35 @@ fn extract_plist_string_value(xml: &str, key: &str) -> Option<String> {
     }
 }
 
+/// 按 Windows 真实版本号 (major, minor, build) 生成精准中文系统名称（供 RtlGetVersion 与跨平台单测使用）
+pub fn classify_windows_version(major: u32, minor: u32, build: u32) -> (String, String) {
+    let ver = format!("{major}.{minor}.{build}");
+    let name = if major == 10 && build >= 26100 {
+        format!("Windows 11 24H2+ (Build {build})")
+    } else if major == 10 && build >= 22631 {
+        format!("Windows 11 23H2 (Build {build})")
+    } else if major == 10 && build >= 22621 {
+        format!("Windows 11 22H2 (Build {build})")
+    } else if major == 10 && build >= 22000 {
+        format!("Windows 11 21H2 (Build {build})")
+    } else if major == 10 && build >= 19045 {
+        format!("Windows 10 22H2 (Build {build})")
+    } else if major == 10 && build >= 19044 {
+        format!("Windows 10 21H2 (Build {build})")
+    } else if major == 10 && build >= 19041 {
+        format!("Windows 10 2004+ (Build {build})")
+    } else if major == 10 && build >= 18362 {
+        format!("Windows 10 1903/1909 (Build {build})")
+    } else if major == 10 && build >= 17763 {
+        format!("Windows 10 1809 (Build {build})")
+    } else if major == 10 {
+        format!("Windows 10 (Build {build})")
+    } else {
+        format!("Windows {major}.{minor} (Build {build})")
+    };
+    (name, ver)
+}
+
 /// 在系统文件管理器中打开指定目录（供「打开配置目录」使用）
 #[allow(dead_code)]
 pub fn open_directory_in_file_manager(dir: &Path) {
@@ -528,5 +560,15 @@ Name=New Empty Window
         let (name, icon) = parse_macos_info_plist(plist);
         assert_eq!(name.as_deref(), Some("微信"));
         assert_eq!(icon.as_deref(), Some("AppIcon.icns"));
+    }
+
+    #[test]
+    fn test_classify_windows_version_generations() {
+        assert!(classify_windows_version(10, 0, 26100).0.contains("Windows 11 24H2+"));
+        assert!(classify_windows_version(10, 0, 22631).0.contains("Windows 11 23H2"));
+        assert!(classify_windows_version(10, 0, 22000).0.contains("Windows 11 21H2"));
+        assert!(classify_windows_version(10, 0, 19045).0.contains("Windows 10 22H2"));
+        assert!(classify_windows_version(10, 0, 18363).0.contains("1903/1909"));
+        assert!(classify_windows_version(6, 3, 9600).0.contains("Windows 6.3"));
     }
 }

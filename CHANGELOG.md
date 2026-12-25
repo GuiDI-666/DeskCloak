@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.6.0 (2026-12-25)
+
+* 引入 `ntdll!RtlGetVersion` 精准系统版本与 Build 探测（不受 manifest 伪装影响），实现 Windows 10 1809 / 1903–1909 / 2004–22H2 / Windows 11 21H2–23H2 / 24H2+ 分级兼容：
+  * 进程 DPI 感知改为三级动态加载降级（`SetProcessDpiAwarenessContext` → `shcore!SetProcessDpiAwareness` → `SetProcessDPIAware`），兼容老版本 Windows 零入口点报错；
+  * 标题栏深浅色按系统 Build 分级调用（Win10 1903–1909 使用 DWM 属性 19、Win10 2004+ 使用属性 20、Win11 22000+ 同步边框/标题色）；
+  * Windows 10 < 19041 自动安全降级为实时 PNG 联动与独立投影窗口模式，绝不强行挂出黑屏框；
+  * 兼容 Windows 11 24H2（Build 26100+）Raised Desktop 架构（识别 `Progman` 下子 `WorkerW` 壁纸层拓扑）。
+* 接入系统级自愈事件监听：`RegisterWindowMessageW("TaskbarCreated")`（资源管理器重启后自动复活托盘图标并重锁桌面）、`WM_DISPLAYCHANGE`（热插拔副屏/改分辨率毫秒级响应）、`WM_POWERBROADCAST`（休眠唤醒自动重建 DWM Thumbnail 防黑屏）、`WM_SETTINGCHANGE`（壁纸与桌面图标网格变动同步刷新）。
+* 新增系统级全局快捷键支持（默认 `Ctrl+Alt+Shift+D` 盲操开关隐身假桌面、`Ctrl+Alt+Shift+N` 盲操轮切下一套方案），并支持可选实时同步导出 `live_fake_desktop.png` 联动 OBS 图像源。
+
 ## v0.5.0 (2026-12-25)
 
 * 跨平台架构重构：将 `windows-sys` 迁移至 `[target.'cfg(windows)'.dependencies]`，拆出统一 `src/platform/` 抽象层（`mod.rs` / `windows.rs` / `macos.rs` / `linux.rs`）与跨平台能力矩阵 `PlatformCapabilities`。

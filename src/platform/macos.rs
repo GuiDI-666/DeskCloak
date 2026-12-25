@@ -267,6 +267,7 @@ impl OverlayEngineHandle {
                     .to_string_lossy()
                     .to_string(),
             ),
+            hotkeys_registered: false,
         }));
 
         let status_clone = status.clone();
