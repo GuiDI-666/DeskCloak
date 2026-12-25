@@ -25,6 +25,9 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 rfd = "0.15"
 dirs = "6"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.31", default-features = false, features = ["x11", "wayland"] }
+
 [target.'cfg(windows)'.dependencies.windows-sys]
 version = "0.59"
 features = [

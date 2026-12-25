@@ -22,6 +22,7 @@ struct CGPoint {
     y: f64,
 }
 
+#[allow(dead_code)]
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct CGSize {
@@ -29,6 +30,7 @@ struct CGSize {
     height: f64,
 }
 
+#[allow(dead_code)]
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct CGRect {

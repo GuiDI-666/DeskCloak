@@ -58,6 +58,7 @@ impl LinuxSessionKind {
 }
 
 /// 运行时操作系统与桌面环境探测结果
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OsEnvironment {
     pub platform: PlatformKind,
@@ -82,6 +83,7 @@ impl Default for OsEnvironment {
 }
 
 /// 各平台/各系统版本能力矩阵（由 OsEnvironment 推导，供引擎降级策略与诊断面板共同消费）
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlatformCapabilities {
     /// 是否支持零切换双视角隐身（本机看真桌面、录屏看假桌面）
@@ -254,6 +256,7 @@ impl Default for EngineStatus {
 }
 
 /// 后台托盘 / 快捷键向 UI 发出的回调事件
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub enum TrayEvent {
     ShowEditor,
@@ -264,6 +267,7 @@ pub enum TrayEvent {
 }
 
 /// UI 发往后台引擎的指令
+#[allow(dead_code)]
 pub enum EngineCommand {
     ApplyConfig(AppConfig),
     Shutdown,
@@ -395,6 +399,7 @@ fn extract_plist_string_value(xml: &str, key: &str) -> Option<String> {
 }
 
 /// 按 Windows 真实版本号 (major, minor, build) 生成精准中文系统名称（供 RtlGetVersion 与跨平台单测使用）
+#[allow(dead_code)]
 pub fn classify_windows_version(major: u32, minor: u32, build: u32) -> (String, String) {
     let ver = format!("{major}.{minor}.{build}");
     let name = if major == 10 && build >= 26100 {

@@ -711,6 +711,7 @@ impl AppConfig {
     }
 
     /// 轮切至下一套方案并返回新的方案 ID（用于全局快捷键盲操）
+    #[allow(dead_code)]
     pub fn cycle_next_scene(&mut self) -> Option<String> {
         if self.scenes.len() <= 1 {
             return None;

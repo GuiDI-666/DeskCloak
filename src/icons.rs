@@ -2,9 +2,11 @@ use crate::model::BuiltinIcon;
 use crate::platform::{parse_linux_desktop_entry, parse_macos_info_plist};
 use std::path::{Path, PathBuf};
 use tiny_skia::{
-    Color, FillRule, GradientStop, LinearGradient, Paint, PathBuilder, Pixmap, Point,
-    PremultipliedColorU8, Rect, SpreadMode, Stroke, Transform,
+    Color, FillRule, GradientStop, LinearGradient, Paint, PathBuilder, Pixmap, Point, Rect,
+    SpreadMode, Stroke, Transform,
 };
+#[cfg(target_os = "windows")]
+use tiny_skia::PremultipliedColorU8;
 
 #[cfg(target_os = "windows")]
 use std::ffi::c_void;
@@ -215,7 +217,9 @@ unsafe fn get_extralarge_hicon_by_index(sys_index: i32) -> HICON {
 /// - .lnk / .url 快捷方式：取 Shell 显示名（含 desktop.ini 本地化名），剥离 .lnk/.url 后缀，绝不变成目标 exe 名！
 /// - 文件夹 / 普通文件：取 Shell 显示名（含系统中文别名），.exe 自动去扩展名更贴近桌面快捷方式习惯
 pub fn resolve_desktop_display_name(path: &str, shell_display_name: Option<&str>) -> String {
-    let p = Path::new(path);
+    // 同时兼容 Windows `\` 与 POSIX `/` 路径分隔符，确保跨平台导入与单测行为一致
+    let basename = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let p = Path::new(basename);
     let ext = p
         .extension()
         .and_then(|s| s.to_str())
