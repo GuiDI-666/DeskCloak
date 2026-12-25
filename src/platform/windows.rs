@@ -1,6 +1,6 @@
 use super::{
     capabilities_for_env, classify_windows_version, EngineCommand, EngineStatus, MonitorInfo,
-    OsEnvironment, PlatformCapabilities, PlatformKind, TrayEvent,
+    OsEnvironment, PlatformCapabilities, TrayEvent,
 };
 use crate::icons::{create_tray_hicon, to_wide_null};
 use crate::model::{AppConfig, ItemKind, LocalViewMode, ScenePreset};
@@ -184,11 +184,9 @@ pub fn detect_os_environment() -> OsEnvironment {
                 "Windows 10 Shell (DWM)"
             };
             OsEnvironment {
-                platform: PlatformKind::Windows,
                 os_name,
                 os_version,
-                windows_build: Some(build),
-                linux_session: None,
+                windows_build: build,
                 desktop_env: desktop_env.into(),
             }
         })
@@ -226,7 +224,7 @@ pub fn set_window_capture_excluded(hwnd: isize, excluded: bool) -> bool {
     if hwnd == 0 {
         return false;
     }
-    let build = detect_os_environment().windows_build.unwrap_or(19041);
+    let build = detect_os_environment().windows_build;
     if excluded && build < 19041 {
         return false;
     }
@@ -257,7 +255,7 @@ pub fn apply_window_titlebar_theme(hwnd: isize, dark: bool) {
     if hwnd == 0 {
         return;
     }
-    let build = detect_os_environment().windows_build.unwrap_or(22000);
+    let build = detect_os_environment().windows_build;
     if build < 18362 {
         return;
     }
@@ -2289,10 +2287,9 @@ mod tests {
     #[test]
     fn test_windows_os_detection_and_real_build() {
         let env = detect_os_environment();
-        assert_eq!(env.platform, PlatformKind::Windows);
         assert!(
-            env.windows_build.unwrap_or(0) >= 10240,
-            "RtlGetVersion must return a real Windows build number, got {:?}",
+            env.windows_build >= 10240,
+            "RtlGetVersion must return a real Windows build number, got {}",
             env.windows_build
         );
         assert!(env.os_name.contains("Build "));

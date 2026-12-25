@@ -2,11 +2,16 @@
 
 ## v0.7.0 (2026-12-25)
 
-* 新增画布与属性编辑 **撤销 / 重做历史栈**（最多保留 50 步，支持连续拖拽与滑块防抖合并），画布顶栏新增快捷撤销/重做图标按钮，支持 `Ctrl+Z` 与 `Ctrl+Y` / `Ctrl+Shift+Z`（macOS 自动兼容 `Cmd`）。
-* 新增 **方案预设分享与高清导出**：支持将任意假桌面方案导出为 `.dcscene.json` 或跨设备导入（自动去重方案 ID 与摆件 ID），并支持一键按当前显示器原生分辨率导出高清假桌面 PNG。
-* 新增全平台通用的 **「独立假桌面投影窗口」**（基于独立次级 Viewport 实时无边距输出，适配 macOS、Linux Wayland/X11 与 Windows 10 `< 19041` 的 OBS 窗口采集场景）。
-* 新增 **「系统兼容与诊断」面板**（顶栏盾牌按钮与画布底栏均可一键打开）：实时展示精确操作系统版本/Build、桌面拓扑与能力矩阵、全局快捷键注册状态开关、实时 PNG 联动路径、配置目录快捷入口及一键复制诊断报告。
-* 升级 GitHub Actions 发布流水线为 **Windows / macOS / Linux 三端构建与测试矩阵**（`windows-latest` / `macos-latest` / `ubuntu-latest`）。
+* 深度升级 **Windows 10 / 11 全版本兼容与系统自愈能力**：
+  * 引入 `ntdll!RtlGetVersion` 真实 Build 探测，覆盖 Windows 10 1809 / 1903–1909 / 2004–22H2 与 Windows 11 21H2–23H2 / 24H2+；
+  * 进程 DPI 感知升级为三级动态加载降级（`PerMonitorV2` → `shcore` → `SetProcessDPIAware`），标题栏深浅色按 Build 分级适配，Windows 10 `< 19041` 自动安全降级无黑窗；
+  * 适配 **Windows 11 24H2 (Build 26100+)** Raised Desktop（`Progman` 子级 `WorkerW`）桌面拓扑；
+  * 新增 `TaskbarCreated`（资源管理器重启自动复活托盘与桌面层）、`WM_DISPLAYCHANGE`（热插拔/改分辨率响应）、`WM_POWERBROADCAST`（休眠唤醒重建 DWM Thumbnail）与 `WM_SETTINGCHANGE` 自愈监听。
+* 新增 **系统级全局快捷键**：默认 `Ctrl+Alt+Shift+D` 盲操开关隐身假桌面、`Ctrl+Alt+Shift+N` 盲操轮切下一套方案（支持一键开关）。
+* 新增 **50 步撤销 / 重做历史栈**（支持连续拖拽与滑块防抖合并），画布顶栏新增快捷撤销/重做按钮，支持 `Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z`。
+* 新增 **方案预设分享与高清导出**：支持 `.dcscene.json` 导入导出（自动去重方案与摆件 ID）及原生分辨率高清假桌面 PNG 一键导出。
+* 新增 **「独立假桌面投影窗口」**（OBS 窗口采集兼容模式，适配老版 Win10 `< 19041`）与 **「系统兼容与诊断」面板**（展示精确 Build、拓扑、能力矩阵、热键/实时 PNG 开关、配置目录快捷入口与诊断报告复制）。
+* 聚焦维护 Windows 单文件体验：移除冗余的 Linux / macOS 适配分支，CI 精简为纯 `windows-latest` 快速单文件构建与发布。
 
 ## v0.6.0 (2026-12-25)
 

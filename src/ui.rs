@@ -3217,8 +3217,8 @@ impl DeskCloakApp {
                             }
                         });
 
-                        // 卡片 2：跨平台兼容输出与全局热键
-                        inspector_card(ui, &pal, "跨平台兼容输出与全局热键", |ui| {
+                        // 卡片 2：兼容输出模式与全局热键
+                        inspector_card(ui, &pal, "兼容输出模式与全局热键", |ui| {
                             ui.horizontal(|ui| {
                                 ui.vertical(|ui| {
                                     ui.horizontal(|ui| {
@@ -3237,7 +3237,7 @@ impl DeskCloakApp {
                                         );
                                         ui.label(
                                             RichText::new(
-                                                "独立假桌面投影窗口（全平台 OBS 窗口采集）",
+                                                "独立假桌面投影窗口（OBS 窗口采集兼容模式）",
                                             )
                                             .size(12.0)
                                             .color(pal.text_primary),
@@ -3245,7 +3245,7 @@ impl DeskCloakApp {
                                     });
                                     ui.label(
                                         RichText::new(
-                                            "适配 macOS / Linux Wayland / 老版 Win10，可在 OBS 中选择窗口采集",
+                                            "适配老版 Windows 10 (< 19041) 或 OBS 单独窗口采集场景",
                                         )
                                         .size(11.0)
                                         .color(pal.text_muted),

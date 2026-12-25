@@ -12,32 +12,14 @@ use tiny_skia::{
     PixmapPaint, Point, PremultipliedColorU8, Rect, SpreadMode, Stroke, Transform,
 };
 
-/// 加载系统自带中文字体字节（跨平台自动探测 Windows / macOS / Linux），供渲染器与 egui 共用一份内存
+/// 加载 Windows 系统自带中文字体字节，供渲染器与 egui 共用一份内存
 pub fn load_system_cjk_font_bytes() -> Option<Arc<Vec<u8>>> {
-    #[cfg(target_os = "windows")]
     let candidates: &[&str] = &[
         r"C:\Windows\Fonts\msyh.ttc",
         r"C:\Windows\Fonts\msyh.ttf",
         r"C:\Windows\Fonts\simhei.ttf",
         r"C:\Windows\Fonts\Deng.ttf",
         r"C:\Windows\Fonts\segoeui.ttf",
-    ];
-    #[cfg(target_os = "macos")]
-    let candidates: &[&str] = &[
-        "/System/Library/Fonts/PingFang.ttc",
-        "/System/Library/Fonts/Hiragino Sans GB.ttc",
-        "/System/Library/Fonts/STHeiti Medium.ttc",
-        "/System/Library/Fonts/STHeiti Light.ttc",
-        "/Library/Fonts/Arial Unicode.ttf",
-    ];
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    let candidates: &[&str] = &[
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
-        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     ];
     for path in candidates {
         if let Ok(bytes) = std::fs::read(path) {
@@ -50,23 +32,10 @@ pub fn load_system_cjk_font_bytes() -> Option<Arc<Vec<u8>>> {
 }
 
 fn load_bold_font_bytes() -> Option<Vec<u8>> {
-    #[cfg(target_os = "windows")]
     let candidates: &[&str] = &[
         r"C:\Windows\Fonts\msyhbd.ttc",
         r"C:\Windows\Fonts\msyhbd.ttf",
         r"C:\Windows\Fonts\segoeuib.ttf",
-    ];
-    #[cfg(target_os = "macos")]
-    let candidates: &[&str] = &[
-        "/System/Library/Fonts/PingFang.ttc",
-        "/System/Library/Fonts/STHeiti Medium.ttc",
-    ];
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    let candidates: &[&str] = &[
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
-        "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
-        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     ];
     for path in candidates {
         if let Ok(bytes) = std::fs::read(path) {
@@ -165,7 +134,6 @@ impl DesktopRenderer {
     }
 
     /// 将 tiny-skia 预乘 RGBA Pixmap 转换为 Win32 32bpp Top-Down BGRA 字节（完全不透明）
-    #[allow(dead_code)]
     pub fn pixmap_to_bgra(pm: &Pixmap, out: &mut Vec<u8>) {
         let len = (pm.width() * pm.height() * 4) as usize;
         if out.len() != len {
