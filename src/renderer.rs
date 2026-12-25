@@ -165,6 +165,7 @@ impl DesktopRenderer {
     }
 
     /// 将 tiny-skia 预乘 RGBA Pixmap 转换为 Win32 32bpp Top-Down BGRA 字节（完全不透明）
+    #[allow(dead_code)]
     pub fn pixmap_to_bgra(pm: &Pixmap, out: &mut Vec<u8>) {
         let len = (pm.width() * pm.height() * 4) as usize;
         if out.len() != len {

@@ -19,7 +19,7 @@ jobs:
           - os: windows-latest
             artifact_name: DeskCloak-windows-x64
             target_kind: windows
-          - os: macos-latest
+          - os: macos-14
             artifact_name: DeskCloak-macos-arm64
             target_kind: macos
           - os: ubuntu-latest
