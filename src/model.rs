@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 /// 控制台界面主题（默认明亮浅色，支持顶栏一键切换）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -663,8 +664,13 @@ impl AppConfig {
         Self::load_with_migration(&path, &legacy)
     }
 
-    /// 原子落盘写入（写临时文件再覆盖，避免意外中断破坏配置 JSON）
+    /// 原子落盘写入（进程内互斥 + 写临时文件再覆盖，避免 UI 与托盘线程并发保存互相踩踏）
     pub fn save_to_path(&self, path: &Path) -> std::io::Result<()> {
+        static SAVE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        let _guard = SAVE_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -1104,5 +1110,31 @@ mod tests {
         assert_eq!(persisted.active_scene().name, "迁移验证方案");
 
         let _ = std::fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn test_concurrent_config_save_never_corrupts_json() {
+        let path = std::env::temp_dir().join("deskcloak_unit_test_concurrent_save.json");
+        let _ = std::fs::remove_file(&path);
+
+        let handles: Vec<_> = (0..4)
+            .map(|tid| {
+                let p = path.clone();
+                std::thread::spawn(move || {
+                    for iter in 0..20 {
+                        let mut cfg = AppConfig::default();
+                        cfg.active_scene_mut().name = format!("线程{tid}-第{iter}次");
+                        cfg.save_to_path(&p).expect("concurrent save");
+                    }
+                })
+            })
+            .collect();
+
+        for h in handles {
+            h.join().expect("save worker join");
+        }
+        let loaded = AppConfig::load_from_path(&path).expect("saved json must stay valid");
+        assert!(!loaded.active_scene().name.is_empty());
+        let _ = std::fs::remove_file(&path);
     }
 }

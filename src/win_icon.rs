@@ -110,6 +110,7 @@ pub fn pick_shortcut_or_program_file(owner_hwnd: isize) -> Option<PathBuf> {
     };
 
     unsafe {
+        let _ = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
         if GetOpenFileNameW(&mut ofn) != 0 {
             let end = file_buf
                 .iter()

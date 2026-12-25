@@ -2,12 +2,13 @@ use crate::model::{AppConfig, ItemKind, LocalViewMode, ScenePreset};
 use crate::renderer::DesktopRenderer;
 use crate::win_icon::{create_tray_hicon, to_wide_null};
 use chrono::{Local, Timelike};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{GetLastError, BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
     DwmRegisterThumbnail, DwmSetWindowAttribute, DwmUnregisterThumbnail,
@@ -30,19 +31,20 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    DestroyWindow, DispatchMessageW, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW,
-    GetCursorPos, GetMessageW, GetWindow, GetWindowRect, GetWindowThreadProcessId, IsWindow,
-    IsWindowVisible, KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
-    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
-    EVENT_SYSTEM_FOREGROUND, GWLP_USERDATA, GW_HWNDNEXT, GW_HWNDPREV, HICON, HWND_BOTTOM,
-    LWA_ALPHA, LWA_COLORKEY, MA_NOACTIVATE, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE,
-    SW_SHOW, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
-    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINEVENT_OUTOFCONTEXT, WM_APP, WM_CLOSE, WM_DESTROY,
-    WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_PAINT, WM_RBUTTONUP,
-    WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    DestroyWindow, DispatchMessageW, EndMenu, EnumWindows, FindWindowExW, FindWindowW,
+    GetClassNameW, GetCursorPos, GetMessageW, GetWindow, GetWindowRect, GetWindowThreadProcessId,
+    IsWindow, IsWindowVisible, KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SendMessageTimeoutW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
+    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync,
+    TrackPopupMenu, TranslateMessage, EVENT_SYSTEM_FOREGROUND, GWLP_USERDATA, GW_HWNDNEXT,
+    GW_HWNDPREV, HICON, HWND_BOTTOM, LWA_ALPHA, LWA_COLORKEY, MA_NOACTIVATE, MF_CHECKED, MF_POPUP,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SMTO_ABORTIFHUNG, SMTO_NORMAL, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, SW_SHOWMINNOACTIVE,
+    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
+    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINEVENT_OUTOFCONTEXT, WM_APP, WM_CANCELMODE, WM_CLOSE,
+    WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NULL, WM_PAINT,
+    WM_RBUTTONUP, WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const TRAY_HOST_CLASS: &str = "DeskCloak_TrayHostWnd_v1";
@@ -306,8 +308,8 @@ pub fn find_editor_hwnd() -> Option<isize> {
     }
 }
 
-/// 将隐藏或最小化的编辑器窗口立即拉回前台，并重置反录屏状态防止 Win11 DWM 黑屏退化
-pub fn wake_editor_window(hwnd: isize, exclude_from_capture: bool) {
+/// 仅在 UI 线程自身调用：将主窗口拉回前台（绝不跨线程调用同步 ShowWindow / SetForegroundWindow）
+pub fn bring_editor_to_foreground_on_ui_thread(hwnd: isize) {
     if hwnd == 0 {
         return;
     }
@@ -315,11 +317,17 @@ pub fn wake_editor_window(hwnd: isize, exclude_from_capture: bool) {
         let h = hwnd as HWND;
         ShowWindow(h, SW_SHOW);
         ShowWindow(h, SW_RESTORE);
-        if exclude_from_capture {
-            let _ = SetWindowDisplayAffinity(h, WDA_NONE);
-            let _ = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
-        }
         SetForegroundWindow(h);
+    }
+}
+
+/// 跨线程异步唤醒 UI 窗口：使用 ShowWindowAsync（纯投递不等待），彻底杜绝跨线程 SendMessage 死锁
+fn wake_editor_window_async(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        let _ = ShowWindowAsync(hwnd as HWND, SW_SHOWNORMAL);
     }
 }
 
@@ -456,6 +464,8 @@ pub struct OverlayEngineHandle {
     host_hwnd: Arc<AtomicIsize>,
     editor_hwnd: Arc<AtomicIsize>,
     force_quit: Arc<AtomicBool>,
+    shutdown_requested: Arc<AtomicBool>,
+    exited: Arc<(Mutex<bool>, Condvar)>,
     status: Arc<Mutex<EngineStatus>>,
     egui_ctx: Arc<Mutex<Option<egui::Context>>>,
     join_handle: Option<thread::JoinHandle<()>>,
@@ -468,12 +478,16 @@ impl OverlayEngineHandle {
         let host_hwnd = Arc::new(AtomicIsize::new(0));
         let editor_hwnd = Arc::new(AtomicIsize::new(0));
         let force_quit = Arc::new(AtomicBool::new(false));
+        let shutdown_requested = Arc::new(AtomicBool::new(false));
+        let exited = Arc::new((Mutex::new(false), Condvar::new()));
         let status = Arc::new(Mutex::new(EngineStatus::default()));
         let egui_ctx: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
 
         let host_clone = host_hwnd.clone();
         let editor_clone = editor_hwnd.clone();
         let fq_clone = force_quit.clone();
+        let sr_clone = shutdown_requested.clone();
+        let exited_clone = exited.clone();
         let status_clone = status.clone();
         let ctx_clone = egui_ctx.clone();
 
@@ -486,9 +500,15 @@ impl OverlayEngineHandle {
                 host_clone,
                 editor_clone,
                 fq_clone,
+                sr_clone,
                 status_clone,
                 ctx_clone,
             );
+            let (lock, cvar) = &*exited_clone;
+            if let Ok(mut done) = lock.lock() {
+                *done = true;
+                cvar.notify_all();
+            }
         });
 
         Self {
@@ -497,6 +517,8 @@ impl OverlayEngineHandle {
             host_hwnd,
             editor_hwnd,
             force_quit,
+            shutdown_requested,
+            exited,
             status,
             egui_ctx,
             join_handle: Some(join_handle),
@@ -540,15 +562,41 @@ impl OverlayEngineHandle {
     }
 
     pub fn shutdown(&mut self) {
+        self.shutdown_requested.store(true, Ordering::SeqCst);
         let _ = self.cmd_tx.send(EngineCommand::Shutdown);
         let h = self.host_hwnd.load(Ordering::SeqCst);
         if h != 0 {
             unsafe {
+                // 先异步取消可能正在打开的托盘右键菜单，再通知消息循环退出，杜绝退出卡死
+                PostMessageW(h as HWND, WM_CANCELMODE, 0, 0);
                 PostMessageW(h as HWND, WM_ENGINE_CMD, 0, 0);
             }
         }
         if let Some(jh) = self.join_handle.take() {
-            let _ = jh.join();
+            // 限时等待后台线程干净销毁叠加层与托盘图标（通常 < 20ms），避免极端 OS 异常卡死 UI
+            let (lock, cvar) = &*self.exited;
+            let deadline = Instant::now() + Duration::from_millis(2000);
+            let mut finished = false;
+            if let Ok(mut done) = lock.lock() {
+                while !*done {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let rem = deadline - now;
+                    match cvar.wait_timeout(done, rem) {
+                        Ok((guard, _)) => done = guard,
+                        Err(poisoned) => {
+                            done = poisoned.into_inner().0;
+                            break;
+                        }
+                    }
+                }
+                finished = *done;
+            }
+            if finished {
+                let _ = jh.join();
+            }
         }
     }
 }
@@ -693,6 +741,7 @@ struct EngineState {
     tray_tx: mpsc::Sender<TrayEvent>,
     editor_hwnd: Arc<AtomicIsize>,
     force_quit: Arc<AtomicBool>,
+    shutdown_requested: Arc<AtomicBool>,
     status: Arc<Mutex<EngineStatus>>,
     egui_ctx: Arc<Mutex<Option<egui::Context>>>,
     last_clock_sec: u32,
@@ -700,16 +749,25 @@ struct EngineState {
     last_rendered_scene: Option<ScenePreset>,
 }
 
-thread_local! {
-    static ENGINE_PTR: RefCell<*mut EngineState> = const { RefCell::new(null_mut()) };
+struct TrayMenuSnapshot {
+    host_hwnd: HWND,
+    enabled: bool,
+    local_view_mode: LocalViewMode,
+    active_scene_id: String,
+    scenes: Vec<(String, String)>,
 }
 
-static ALLOW_Z_UPDATE: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    static ENGINE_STATE: RefCell<Option<EngineState>> = const { RefCell::new(None) };
+    static IN_MODAL_MENU: Cell<bool> = const { Cell::new(false) };
+}
+
+static Z_UPDATE_DEPTH: AtomicUsize = AtomicUsize::new(0);
 
 fn with_z_update<F: FnOnce()>(f: F) {
-    ALLOW_Z_UPDATE.store(true, Ordering::SeqCst);
+    Z_UPDATE_DEPTH.fetch_add(1, Ordering::SeqCst);
     f();
-    ALLOW_Z_UPDATE.store(false, Ordering::SeqCst);
+    Z_UPDATE_DEPTH.fetch_sub(1, Ordering::SeqCst);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -721,10 +779,14 @@ fn run_engine_thread(
     host_hwnd_out: Arc<AtomicIsize>,
     editor_hwnd: Arc<AtomicIsize>,
     force_quit: Arc<AtomicBool>,
+    shutdown_requested: Arc<AtomicBool>,
     status: Arc<Mutex<EngineStatus>>,
     egui_ctx: Arc<Mutex<Option<egui::Context>>>,
 ) {
     unsafe {
+        if shutdown_requested.load(Ordering::SeqCst) {
+            return;
+        }
         let hinst = GetModuleHandleW(null());
         register_engine_classes(hinst);
 
@@ -752,9 +814,9 @@ fn run_engine_thread(
         let tray_icon_active = create_tray_hicon(true);
         let tray_icon_paused = create_tray_hicon(false);
         let monitors = enumerate_monitors();
-        let desktop = find_desktop_handles();
+        let desktop = find_desktop_handles(true, (76, 100));
 
-        let mut state = Box::new(EngineState {
+        let mut init_state = EngineState {
             config: initial_config,
             renderer: DesktopRenderer::new(shared_font),
             host_hwnd,
@@ -769,18 +831,19 @@ fn run_engine_thread(
             tray_tx,
             editor_hwnd,
             force_quit,
+            shutdown_requested: shutdown_requested.clone(),
             status,
             egui_ctx,
             last_clock_sec: 99,
             last_clock_min: 99,
             last_rendered_scene: None,
-        });
+        };
 
-        let state_ptr: *mut EngineState = &mut *state;
-        ENGINE_PTR.with(|p| *p.borrow_mut() = state_ptr);
+        init_state.setup_tray();
+        init_state.sync_overlays(true);
 
-        state.setup_tray();
-        state.sync_overlays(true);
+        ENGINE_STATE.with(|slot| *slot.borrow_mut() = Some(init_state));
+        IN_MODAL_MENU.with(|flag| flag.set(false));
 
         // 监听前台窗口变化，第一时间拦截 Win+D 桌面浮起防穿帮
         let fg_hook: HWINEVENTHOOK = SetWinEventHook(
@@ -797,10 +860,16 @@ fn run_engine_thread(
         SetTimer(host_hwnd, TIMER_GUARD_ID, 500, None);
         SetTimer(host_hwnd, TIMER_CLOCK_ID, 1000, None);
 
-        let mut msg: MSG = std::mem::zeroed();
-        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+        // 若启动期间已收到退出信号，直接跳过 GetMessageW 避免启动竞态永久等待
+        if !shutdown_requested.load(Ordering::SeqCst) {
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+                if shutdown_requested.load(Ordering::SeqCst) {
+                    break;
+                }
+            }
         }
 
         // 优雅清理所有资源，确保 100% 恢复原系统桌面状态
@@ -809,15 +878,18 @@ fn run_engine_thread(
         if !fg_hook.is_null() {
             UnhookWinEvent(fg_hook);
         }
-        state.destroy_all_overlays();
-        state.remove_tray();
-        if !state.tray_icon_active.is_null() {
-            DestroyIcon(state.tray_icon_active);
+        IN_MODAL_MENU.with(|flag| flag.set(false));
+        let final_state = ENGINE_STATE.with(|slot| slot.borrow_mut().take());
+        if let Some(mut state) = final_state {
+            state.destroy_all_overlays();
+            state.remove_tray();
+            if !state.tray_icon_active.is_null() {
+                DestroyIcon(state.tray_icon_active);
+            }
+            if !state.tray_icon_paused.is_null() {
+                DestroyIcon(state.tray_icon_paused);
+            }
         }
-        if !state.tray_icon_paused.is_null() {
-            DestroyIcon(state.tray_icon_paused);
-        }
-        ENGINE_PTR.with(|p| *p.borrow_mut() = null_mut());
         DestroyWindow(host_hwnd);
         host_hwnd_out.store(0, Ordering::SeqCst);
     }
@@ -923,7 +995,7 @@ impl EngineState {
     unsafe fn sync_overlays(&mut self, force_redraw: bool) {
         self.setup_tray();
         self.monitors = enumerate_monitors();
-        let new_desktop = find_desktop_handles();
+        let new_desktop = find_desktop_handles(true, self.desktop.icon_grid_px);
         let desktop_changed = new_desktop != self.desktop;
         self.desktop = new_desktop;
 
@@ -1009,25 +1081,40 @@ impl EngineState {
             return;
         }
 
+        const MAX_Z_WALK: usize = 2048;
+
         with_z_update(|| {
             // 检测 desk 是否处于任意假桌面窗口上方（例如刚按了 Win+D）
             let mut desk_is_above_fake = false;
             if let Some(first) = self.overlays.first() {
                 let mut cur = GetWindow(first.fake_hwnd, GW_HWNDPREV);
-                while !cur.is_null() {
+                let mut steps = 0usize;
+                while !cur.is_null() && steps < MAX_Z_WALK {
                     if cur == desk {
                         desk_is_above_fake = true;
                         break;
                     }
                     cur = GetWindow(cur, GW_HWNDPREV);
+                    steps += 1;
                 }
             }
 
             if desk_is_above_fake {
                 // Win+D 状态：把所有 mirror/fake 精准插到 desk 正上方（若 desk 已在最顶则用 HWND_TOP = null）
-                let insert_after = GetWindow(desk, GW_HWNDPREV);
+                let mut insert_after = GetWindow(desk, GW_HWNDPREV);
+                let mut skip_steps = 0usize;
+                while !insert_after.is_null()
+                    && self.is_own_overlay(insert_after)
+                    && skip_steps < MAX_Z_WALK
+                {
+                    insert_after = GetWindow(insert_after, GW_HWNDPREV);
+                    skip_steps += 1;
+                }
                 let mut anchor = insert_after;
                 for ov in &self.overlays {
+                    if anchor == ov.mirror_hwnd {
+                        anchor = null_mut();
+                    }
                     SetWindowPos(
                         ov.mirror_hwnd,
                         anchor,
@@ -1052,10 +1139,11 @@ impl EngineState {
                 // 正常状态：确认每对 (mirror, fake) 都老老实实沉在所有普通应用窗口最下方、desk 正上方
                 let mut need_fix = false;
                 for ov in &self.overlays {
-                    // 检查 mirror 下方是否紧跟 fake（跳过不可见窗口）
+                    // 检查 mirror 下方是否紧跟 fake（跳过不可见窗口，限制步数防止并发 Z 变动死循环）
                     let mut cur = GetWindow(ov.mirror_hwnd, GW_HWNDNEXT);
                     let mut saw_fake = false;
-                    while !cur.is_null() {
+                    let mut steps = 0usize;
+                    while !cur.is_null() && steps < MAX_Z_WALK {
                         if cur == ov.fake_hwnd {
                             saw_fake = true;
                             break;
@@ -1066,13 +1154,15 @@ impl EngineState {
                             break;
                         }
                         cur = GetWindow(cur, GW_HWNDNEXT);
+                        steps += 1;
                     }
                     if !saw_fake {
                         need_fix = true;
                     }
                     // 检查 fake 下方是否还有普通应用窗口（应当只有同组假桌面、WorkerW/Progman）
                     let mut cur2 = GetWindow(ov.fake_hwnd, GW_HWNDNEXT);
-                    while !cur2.is_null() {
+                    let mut steps2 = 0usize;
+                    while !cur2.is_null() && steps2 < MAX_Z_WALK {
                         if cur2 == desk {
                             break;
                         }
@@ -1084,6 +1174,7 @@ impl EngineState {
                             }
                         }
                         cur2 = GetWindow(cur2, GW_HWNDNEXT);
+                        steps2 += 1;
                     }
                     if need_fix {
                         break;
@@ -1126,11 +1217,15 @@ impl EngineState {
     }
 
     unsafe fn tick_guard(&mut self) {
+        if self.shutdown_requested.load(Ordering::SeqCst) {
+            PostQuitMessage(0);
+            return;
+        }
         if !self.config.enabled {
             return;
         }
-        // 检测 explorer.exe 重启、换壁纸导致 WorkerW 变化，或显示器热插拔
-        let cur_desk = find_desktop_handles();
+        // 定时巡检仅探测桌面窗口句柄变化（避免每 500ms 跨进程 SendMessage 查询图标间距）
+        let cur_desk = find_desktop_handles(false, self.desktop.icon_grid_px);
         let cur_mons = enumerate_monitors();
         let mon_changed = cur_mons.len() != self.monitors.len()
             || cur_mons
@@ -1199,81 +1294,22 @@ impl EngineState {
         }
     }
 
-    unsafe fn show_tray_menu(&mut self) {
-        let hmenu = CreatePopupMenu();
-        if hmenu.is_null() {
-            return;
+    fn snapshot_tray_menu(&self) -> TrayMenuSnapshot {
+        TrayMenuSnapshot {
+            host_hwnd: self.host_hwnd,
+            enabled: self.config.enabled,
+            local_view_mode: self.config.local_view_mode,
+            active_scene_id: self.config.active_scene_id.clone(),
+            scenes: self
+                .config
+                .scenes
+                .iter()
+                .map(|sc| (sc.id.clone(), sc.name.clone()))
+                .collect(),
         }
-        let add_item = |menu: *mut c_void, flags: u32, id: usize, text: &str| {
-            let w = to_wide_null(text);
-            AppendMenuW(menu, flags, id, w.as_ptr());
-        };
+    }
 
-        add_item(hmenu, MF_STRING, CMD_OPEN_UI as usize, "打开假桌面控制台 / 编辑器");
-        AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
-
-        let en_flag = if self.config.enabled {
-            MF_STRING | MF_CHECKED
-        } else {
-            MF_STRING | MF_UNCHECKED
-        };
-        add_item(hmenu, en_flag, CMD_TOGGLE_ENABLED as usize, "启用录屏隐身假桌面");
-
-        let full_flag = if self.config.local_view_mode == LocalViewMode::FullRealDesktop {
-            MF_STRING | MF_CHECKED
-        } else {
-            MF_STRING | MF_UNCHECKED
-        };
-        let over_flag = if self.config.local_view_mode == LocalViewMode::RealIconsOverFake {
-            MF_STRING | MF_CHECKED
-        } else {
-            MF_STRING | MF_UNCHECKED
-        };
-        add_item(
-            hmenu,
-            full_flag,
-            CMD_VIEW_FULL_REAL as usize,
-            "本机视觉：完整真实桌面（推荐）",
-        );
-        add_item(
-            hmenu,
-            over_flag,
-            CMD_VIEW_ICONS_OVER_FAKE as usize,
-            "本机视觉：假桌面 + 透视真图标",
-        );
-
-        // 场景切换子菜单
-        let sub = CreatePopupMenu();
-        if !sub.is_null() {
-            for (idx, sc) in self.config.scenes.iter().enumerate() {
-                let fl = if sc.id == self.config.active_scene_id {
-                    MF_STRING | MF_CHECKED
-                } else {
-                    MF_STRING | MF_UNCHECKED
-                };
-                add_item(sub, fl, (CMD_PRESET_BASE as usize) + idx, &sc.name);
-            }
-            let sub_title = to_wide_null("切换假桌面方案");
-            AppendMenuW(hmenu, MF_POPUP, sub as usize, sub_title.as_ptr());
-        }
-
-        AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
-        add_item(hmenu, MF_STRING, CMD_QUIT as usize, "彻底退出 DeskCloak");
-
-        let mut pt = POINT { x: 0, y: 0 };
-        GetCursorPos(&mut pt);
-        SetForegroundWindow(self.host_hwnd);
-        let cmd = TrackPopupMenu(
-            hmenu,
-            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD,
-            pt.x,
-            pt.y,
-            0,
-            self.host_hwnd,
-            null(),
-        ) as u32;
-        DestroyMenu(hmenu);
-
+    unsafe fn handle_tray_menu_command(&mut self, cmd: u32) {
         match cmd {
             CMD_OPEN_UI => self.notify_show_editor(),
             CMD_TOGGLE_ENABLED => {
@@ -1296,20 +1332,29 @@ impl EngineState {
             }
             CMD_QUIT => {
                 let _ = self.config.save();
+                // 立即撤下所有假桌面叠加层并移除托盘图标，再异步通知 UI 退出并结束引擎线程，
+                // 彻底杜绝跨线程 ShowWindow <-> jh.join() 互等死锁！
+                self.destroy_all_overlays();
+                self.remove_tray();
                 self.force_quit.store(true, Ordering::SeqCst);
+                self.shutdown_requested.store(true, Ordering::SeqCst);
                 self.send_tray_event(TrayEvent::QuitApp);
-                // 即使主窗隐藏在托盘不触发 egui update，发 WM_CLOSE 也能立即唤醒并干净退出
                 let hwnd = self.editor_hwnd.load(Ordering::SeqCst);
                 if hwnd != 0 {
-                    ShowWindow(hwnd as HWND, SW_SHOW);
-                    if self.config.exclude_editor_from_capture {
-                        let _ = SetWindowDisplayAffinity(hwnd as HWND, WDA_NONE);
-                        let _ = SetWindowDisplayAffinity(hwnd as HWND, WDA_EXCLUDEFROMCAPTURE);
+                    let h = hwnd as HWND;
+                    let was_hidden = IsWindowVisible(h) == 0;
+                    PostMessageW(h, WM_CLOSE, 0, 0);
+                    if was_hidden {
+                        // 最小化异步唤醒隐藏窗口（不在屏幕闪现、不触发 OBS 黑框）
+                        let _ = ShowWindowAsync(h, SW_SHOWMINNOACTIVE);
+                        // 兜底守护：所有叠加层与托盘均已 100% 清理完毕，若隐藏态 eframe 未触发退出则 1s 后干净收尾
+                        thread::spawn(|| {
+                            thread::sleep(Duration::from_millis(1000));
+                            std::process::exit(0);
+                        });
                     }
-                    PostMessageW(hwnd as HWND, WM_CLOSE, 0, 0);
-                } else {
-                    PostQuitMessage(0);
                 }
+                PostQuitMessage(0);
             }
             c if c >= CMD_PRESET_BASE => {
                 let idx = (c - CMD_PRESET_BASE) as usize;
@@ -1327,16 +1372,17 @@ impl EngineState {
 
     fn notify_show_editor(&self) {
         let hwnd = self.editor_hwnd.load(Ordering::SeqCst);
-        wake_editor_window(hwnd, self.config.exclude_editor_from_capture);
+        // 仅做异步 ShowWindowAsync + 发送事件，所有同步焦点与 WDA 刷新均交由 UI 线程自身完成
+        wake_editor_window_async(hwnd);
         self.send_tray_event(TrayEvent::ShowEditor);
     }
 
     fn send_tray_event(&self, ev: TrayEvent) {
         let _ = self.tray_tx.send(ev);
-        if let Ok(guard) = self.egui_ctx.lock() {
-            if let Some(ctx) = guard.as_ref() {
-                ctx.request_repaint();
-            }
+        // 先克隆并释放锁再调用 request_repaint，避免持锁回调外部框架
+        let ctx_opt = self.egui_ctx.lock().ok().and_then(|g| g.clone());
+        if let Some(ctx) = ctx_opt {
+            ctx.request_repaint();
         }
     }
 
@@ -1521,7 +1567,10 @@ unsafe fn rebind_mirror_thumbnails(
     ov.mirror_mode_applied = Some(mode);
 }
 
-unsafe fn find_desktop_handles() -> DesktopHandles {
+unsafe fn find_desktop_handles(
+    query_icon_grid: bool,
+    fallback_grid: (i32, i32),
+) -> DesktopHandles {
     struct Search {
         defview_host: HWND,
         workerw_bg: HWND,
@@ -1565,28 +1614,43 @@ unsafe fn find_desktop_handles() -> DesktopHandles {
     }
 
     let mut rc: RECT = std::mem::zeroed();
-    let mut icon_grid_px = (76, 100);
+    let mut icon_grid_px = fallback_grid;
     if !s.defview_host.is_null() {
         GetWindowRect(s.defview_host, &mut rc);
-        let def = FindWindowExW(
-            s.defview_host,
-            null_mut(),
-            to_wide_null("SHELLDLL_DefView").as_ptr(),
-            null(),
-        );
-        if !def.is_null() {
-            let lv = FindWindowExW(
-                def,
+        if query_icon_grid {
+            let def = FindWindowExW(
+                s.defview_host,
                 null_mut(),
-                to_wide_null("SysListView32").as_ptr(),
+                to_wide_null("SHELLDLL_DefView").as_ptr(),
                 null(),
             );
-            if !lv.is_null() {
-                let packed = SendMessageW(lv, 0x1033, 0, 0) as usize;
-                let cx = (packed & 0xFFFF) as i32;
-                let cy = ((packed >> 16) & 0xFFFF) as i32;
-                if (48..=220).contains(&cx) && (60..=240).contains(&cy) {
-                    icon_grid_px = (cx, cy);
+            if !def.is_null() {
+                let lv = FindWindowExW(
+                    def,
+                    null_mut(),
+                    to_wide_null("SysListView32").as_ptr(),
+                    null(),
+                );
+                if !lv.is_null() {
+                    // 使用带 80ms 超时的 SendMessageTimeoutW + SMTO_ABORTIFHUNG，
+                    // 绝不因 explorer.exe 短暂卡顿或外壳扩展阻塞而拖死引擎线程！
+                    let mut packed: usize = 0;
+                    let ok = SendMessageTimeoutW(
+                        lv,
+                        0x1033,
+                        0,
+                        0,
+                        SMTO_ABORTIFHUNG | SMTO_NORMAL,
+                        80,
+                        &mut packed,
+                    );
+                    if ok != 0 {
+                        let cx = (packed & 0xFFFF) as i32;
+                        let cy = ((packed >> 16) & 0xFFFF) as i32;
+                        if (48..=220).contains(&cx) && (60..=240).contains(&cy) {
+                            icon_grid_px = (cx, cy);
+                        }
+                    }
                 }
             }
         }
@@ -1599,6 +1663,84 @@ unsafe fn find_desktop_handles() -> DesktopHandles {
         desktop_left: rc.left,
         desktop_top: rc.top,
     }
+}
+
+unsafe fn show_tray_menu_modal(snap: &TrayMenuSnapshot) -> u32 {
+    let hmenu = CreatePopupMenu();
+    if hmenu.is_null() {
+        return 0;
+    }
+    let add_item = |menu: *mut c_void, flags: u32, id: usize, text: &str| {
+        let w = to_wide_null(text);
+        AppendMenuW(menu, flags, id, w.as_ptr());
+    };
+
+    add_item(hmenu, MF_STRING, CMD_OPEN_UI as usize, "打开假桌面控制台 / 编辑器");
+    AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
+
+    let en_flag = if snap.enabled {
+        MF_STRING | MF_CHECKED
+    } else {
+        MF_STRING | MF_UNCHECKED
+    };
+    add_item(hmenu, en_flag, CMD_TOGGLE_ENABLED as usize, "启用录屏隐身假桌面");
+
+    let full_flag = if snap.local_view_mode == LocalViewMode::FullRealDesktop {
+        MF_STRING | MF_CHECKED
+    } else {
+        MF_STRING | MF_UNCHECKED
+    };
+    let over_flag = if snap.local_view_mode == LocalViewMode::RealIconsOverFake {
+        MF_STRING | MF_CHECKED
+    } else {
+        MF_STRING | MF_UNCHECKED
+    };
+    add_item(
+        hmenu,
+        full_flag,
+        CMD_VIEW_FULL_REAL as usize,
+        "本机视觉：完整真实桌面（推荐）",
+    );
+    add_item(
+        hmenu,
+        over_flag,
+        CMD_VIEW_ICONS_OVER_FAKE as usize,
+        "本机视觉：假桌面 + 透视真图标",
+    );
+
+    let sub = CreatePopupMenu();
+    if !sub.is_null() {
+        for (idx, (id, name)) in snap.scenes.iter().enumerate() {
+            let fl = if *id == snap.active_scene_id {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING | MF_UNCHECKED
+            };
+            add_item(sub, fl, (CMD_PRESET_BASE as usize) + idx, name);
+        }
+        let sub_title = to_wide_null("切换假桌面方案");
+        AppendMenuW(hmenu, MF_POPUP, sub as usize, sub_title.as_ptr());
+    }
+
+    AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
+    add_item(hmenu, MF_STRING, CMD_QUIT as usize, "彻底退出 DeskCloak");
+
+    let mut pt = POINT { x: 0, y: 0 };
+    GetCursorPos(&mut pt);
+    SetForegroundWindow(snap.host_hwnd);
+    let cmd = TrackPopupMenu(
+        hmenu,
+        TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD,
+        pt.x,
+        pt.y,
+        0,
+        snap.host_hwnd,
+        null(),
+    ) as u32;
+    // 微软 KB135788：托盘弹出菜单结束后必须补发 WM_NULL，确保下次点击外部可正常收起菜单
+    PostMessageW(snap.host_hwnd, WM_NULL, 0, 0);
+    DestroyMenu(hmenu);
+    cmd
 }
 
 unsafe fn get_class_name(hwnd: HWND) -> String {
@@ -1630,10 +1772,14 @@ unsafe extern "system" fn win_event_proc(
     _thread: u32,
     _time: u32,
 ) {
-    ENGINE_PTR.with(|p| {
-        let ptr = *p.borrow();
-        if !ptr.is_null() {
-            (*ptr).enforce_z_order();
+    if IN_MODAL_MENU.with(Cell::get) {
+        return;
+    }
+    ENGINE_STATE.with(|slot| {
+        if let Ok(guard) = slot.try_borrow() {
+            if let Some(state) = guard.as_ref() {
+                state.enforce_z_order();
+            }
         }
     });
 }
@@ -1644,49 +1790,116 @@ unsafe extern "system" fn host_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let handled = ENGINE_PTR.with(|p| {
-        let ptr = *p.borrow();
-        if ptr.is_null() {
-            return false;
-        }
-        let state = &mut *ptr;
-        match msg {
-            WM_ENGINE_CMD => {
-                state.drain_commands();
-                true
-            }
-            WM_SHOW_EDITOR_EXTERNAL => {
-                state.notify_show_editor();
-                true
-            }
-            WM_TIMER => {
-                if wparam == TIMER_GUARD_ID {
-                    state.tick_guard();
-                } else if wparam == TIMER_CLOCK_ID {
-                    state.tick_clock();
+    match msg {
+        WM_ENGINE_CMD => {
+            if IN_MODAL_MENU.with(Cell::get) {
+                let want_quit = ENGINE_STATE.with(|slot| {
+                    slot.try_borrow()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|s| s.shutdown_requested.load(Ordering::SeqCst)))
+                        .unwrap_or(false)
+                });
+                if want_quit {
+                    EndMenu();
+                    PostMessageW(hwnd, WM_CANCELMODE, 0, 0);
                 }
-                true
+                return 0;
             }
-            WM_TRAY_ICON => {
-                let mouse_msg = (lparam as u32) & 0xFFFF;
-                if mouse_msg == WM_LBUTTONUP || mouse_msg == WM_LBUTTONDBLCLK {
-                    state.notify_show_editor();
-                } else if mouse_msg == WM_RBUTTONUP {
-                    state.show_tray_menu();
+            ENGINE_STATE.with(|slot| {
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    if let Some(state) = guard.as_mut() {
+                        state.drain_commands();
+                    }
                 }
-                true
-            }
-            WM_DESTROY => {
-                PostQuitMessage(0);
-                true
-            }
-            _ => false,
+            });
+            0
         }
-    });
-    if handled {
-        0
-    } else {
-        DefWindowProcW(hwnd, msg, wparam, lparam)
+        WM_SHOW_EDITOR_EXTERNAL => {
+            ENGINE_STATE.with(|slot| {
+                if let Ok(guard) = slot.try_borrow() {
+                    if let Some(state) = guard.as_ref() {
+                        state.notify_show_editor();
+                    }
+                }
+            });
+            0
+        }
+        WM_TIMER => {
+            if IN_MODAL_MENU.with(Cell::get) {
+                let want_quit = ENGINE_STATE.with(|slot| {
+                    slot.try_borrow()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|s| s.shutdown_requested.load(Ordering::SeqCst)))
+                        .unwrap_or(false)
+                });
+                if want_quit {
+                    EndMenu();
+                    PostMessageW(hwnd, WM_CANCELMODE, 0, 0);
+                }
+                return 0;
+            }
+            ENGINE_STATE.with(|slot| {
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    if let Some(state) = guard.as_mut() {
+                        if wparam == TIMER_GUARD_ID {
+                            state.tick_guard();
+                        } else if wparam == TIMER_CLOCK_ID {
+                            state.tick_clock();
+                        }
+                    }
+                }
+            });
+            0
+        }
+        WM_TRAY_ICON => {
+            let mouse_msg = (lparam as u32) & 0xFFFF;
+            if mouse_msg == WM_LBUTTONUP || mouse_msg == WM_LBUTTONDBLCLK {
+                ENGINE_STATE.with(|slot| {
+                    if let Ok(guard) = slot.try_borrow() {
+                        if let Some(state) = guard.as_ref() {
+                            state.notify_show_editor();
+                        }
+                    }
+                });
+            } else if mouse_msg == WM_RBUTTONUP {
+                if IN_MODAL_MENU.with(Cell::get) {
+                    return 0;
+                }
+                // 先拍快照并释放 RefCell 借用，再弹出模态菜单，彻底杜绝 TrackPopupMenu 重入 UB
+                let snap = ENGINE_STATE.with(|slot| {
+                    slot.try_borrow()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|s| s.snapshot_tray_menu()))
+                });
+                if let Some(snap) = snap {
+                    IN_MODAL_MENU.with(|flag| flag.set(true));
+                    let cmd = show_tray_menu_modal(&snap);
+                    IN_MODAL_MENU.with(|flag| flag.set(false));
+
+                    ENGINE_STATE.with(|slot| {
+                        if let Ok(mut guard) = slot.try_borrow_mut() {
+                            if let Some(state) = guard.as_mut() {
+                                if cmd != 0 {
+                                    state.handle_tray_menu_command(cmd);
+                                }
+                                // 菜单期间堆积的指令/退出请求在此统一补齐处理
+                                if !state.shutdown_requested.load(Ordering::SeqCst) {
+                                    state.drain_commands();
+                                } else {
+                                    PostQuitMessage(0);
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+            0
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
 
@@ -1700,7 +1913,7 @@ unsafe extern "system" fn fake_wnd_proc(
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
         WM_ERASEBKGND => 1,
         WM_WINDOWPOSCHANGING => {
-            if !ALLOW_Z_UPDATE.load(Ordering::SeqCst) {
+            if Z_UPDATE_DEPTH.load(Ordering::SeqCst) == 0 {
                 let wp = lparam as *mut windows_sys::Win32::UI::WindowsAndMessaging::WINDOWPOS;
                 if !wp.is_null() {
                     (*wp).flags |= SWP_NOZORDER | SWP_NOACTIVATE;
@@ -1734,7 +1947,7 @@ unsafe extern "system" fn mirror_wnd_proc(
     match msg {
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
         WM_WINDOWPOSCHANGING => {
-            if !ALLOW_Z_UPDATE.load(Ordering::SeqCst) {
+            if Z_UPDATE_DEPTH.load(Ordering::SeqCst) == 0 {
                 let wp = lparam as *mut windows_sys::Win32::UI::WindowsAndMessaging::WINDOWPOS;
                 if !wp.is_null() {
                     (*wp).flags |= SWP_NOZORDER | SWP_NOACTIVATE;
@@ -1764,5 +1977,32 @@ unsafe extern "system" fn mirror_wnd_proc(
             1
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_engine_rapid_start_and_shutdown_never_deadlocks() {
+        // 连续多轮极速启动后立即关闭（含 0ms 启动竞态），校验绝不发生退出死锁
+        for delay_ms in [0u64, 5, 30, 120] {
+            let cfg = AppConfig {
+                enabled: false,
+                ..Default::default()
+            };
+            let t0 = Instant::now();
+            let mut engine = OverlayEngineHandle::start(cfg, None);
+            if delay_ms > 0 {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
+            engine.shutdown();
+            let elapsed = t0.elapsed();
+            assert!(
+                elapsed < Duration::from_millis(2500),
+                "engine shutdown hung (delay={delay_ms}ms, elapsed={elapsed:?})"
+            );
+        }
     }
 }

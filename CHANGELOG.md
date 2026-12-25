@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.4.5 (2026-12-25)
+
+* 根治高发跨线程死锁无响应（`AppHangB1 / Cross-thread;Deadlock`）：彻底移除后台引擎线程对 UI 主窗口的同步 `ShowWindow` / `SetWindowDisplayAffinity` / `SetForegroundWindow` 跨线程调用，改为纯异步 `ShowWindowAsync` + 消息通道交由 UI 线程自身处理；托盘「彻底退出」优先清理叠加层并立即结束引擎消息循环，消除与 `on_exit -> shutdown` 的互等死锁。
+* 为 `OverlayEngineHandle::shutdown()` 增加取消托盘模态菜单（`WM_CANCELMODE`）、启动竞态退出标志与 2 秒限时安全等待，避免退出时永久挂起主线程。
+* 将 500ms 守护轮询中的跨进程 `SendMessageW(SysListView32)` 改为仅在桌面宿主变更时按需调用 80ms 超时的 `SendMessageTimeoutW(SMTO_ABORTIFHUNG)`，防止 `explorer.exe` 或第三方外壳扩展卡顿拖死本软件。
+* 用安全 `RefCell<Option<EngineState>>` + 模态菜单重入锁重构托盘消息处理，消除 `TrackPopupMenu` 嵌套消息循环下的重入风险；同时为 `enforce_z_order()` 的窗口链表遍历加上 2048 步上限防止并发 Z-Order 变动死循环。
+* 将全部 5 处文件选择对话框迁移至独立 STA 后台线程异步执行，避免阻塞 `eframe` 主渲染循环或受外壳扩展拖慢导致假死；为 `AppConfig::save_to_path` 增加进程内互斥锁防止双线程并发落盘冲突。
+
 ## v0.4.4 (2026-12-22)
 
 * 修复 OBS（WGC 显示器采集）下控制台窗口隐藏到系统托盘后再重新打开时变成纯黑矩形窗口的问题：在窗口恢复可见时原子重置 `WDA_NONE → WDA_EXCLUDEFROMCAPTURE` 绕过 Windows 11 DWM 合成器退化缺陷，并同步刷新引擎侧状态。

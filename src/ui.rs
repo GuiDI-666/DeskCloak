@@ -3,9 +3,9 @@ use crate::model::{
     IconSource, ItemKind, LocalViewMode, ScenePreset, UiTheme, WallpaperFit,
 };
 use crate::overlay::{
-    apply_window_titlebar_theme, capture_monitor_as_recorder, capture_window_rgba,
-    find_editor_hwnd, is_window_visible, set_window_capture_excluded, MonitorInfo,
-    OverlayEngineHandle, TrayEvent,
+    apply_window_titlebar_theme, bring_editor_to_foreground_on_ui_thread,
+    capture_monitor_as_recorder, capture_window_rgba, find_editor_hwnd, is_window_visible,
+    set_window_capture_excluded, MonitorInfo, OverlayEngineHandle, TrayEvent,
 };
 use crate::renderer::{probe_image_info, DesktopRenderer};
 use crate::widgets::{
@@ -21,9 +21,17 @@ use egui::{
     Frame, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions,
     Ui, Vec2, ViewportCommand,
 };
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
+
+enum FilePickTarget {
+    ImportProgram,
+    AddImageSticker,
+    SetWallpaper { scene_id: String },
+    ReplaceIconSource { scene_id: String, item_id: u64 },
+    ReplaceStickerImage { scene_id: String, item_id: u64 },
+}
 
 #[derive(Clone, Copy)]
 enum DragMode {
@@ -76,6 +84,7 @@ pub struct DeskCloakApp {
     focus_rename_box: bool,
     scroll_to_active_scene: bool,
     toast_msg: Option<(String, Instant)>,
+    pending_file_pick: Option<(FilePickTarget, mpsc::Receiver<Option<PathBuf>>)>,
 
     ui_shot_path: Option<String>,
     ui_shot_frames: u32,
@@ -133,6 +142,7 @@ impl DeskCloakApp {
             focus_rename_box: false,
             scroll_to_active_scene: false,
             toast_msg: None,
+            pending_file_pick: None,
             ui_shot_path,
             ui_shot_frames: 0,
             #[cfg(test)]
@@ -183,6 +193,107 @@ impl DeskCloakApp {
         self.toast_msg = Some((msg.into(), Instant::now()));
     }
 
+    /// 在独立 STA 后台线程打开文件选择框，绝不在 eframe::update 主循环中同步阻塞，
+    /// 避免第三方外壳扩展（如 360/云盘）或未设父窗口的模态对话框引发主窗口假死。
+    fn spawn_file_picker<F>(&mut self, ctx: &egui::Context, target: FilePickTarget, picker: F)
+    where
+        F: FnOnce() -> Option<PathBuf> + Send + 'static,
+    {
+        if self.pending_file_pick.is_some() {
+            self.set_toast("已有文件选择窗口打开，请先完成选择或取消");
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let ctx_clone = ctx.clone();
+        self.pending_file_pick = Some((target, rx));
+        std::thread::spawn(move || {
+            let picked = picker();
+            let _ = tx.send(picked);
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn poll_file_picker(&mut self, grid: DesktopIconGrid) {
+        let Some((_, rx)) = &self.pending_file_pick else {
+            return;
+        };
+        let result = match rx.try_recv() {
+            Ok(opt_path) => Some(opt_path),
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Some(None),
+        };
+        let Some((target, _)) = self.pending_file_pick.take() else {
+            return;
+        };
+        let Some(Some(path)) = result else {
+            return;
+        };
+
+        match target {
+            FilePickTarget::ImportProgram => {
+                self.add_dropped_file(&path, None, false, grid);
+            }
+            FilePickTarget::AddImageSticker => {
+                self.add_dropped_file(&path, Some((0.5, 0.45)), false, grid);
+            }
+            FilePickTarget::SetWallpaper { scene_id } => {
+                let ps = path.to_string_lossy().to_string();
+                match probe_image_info(&ps) {
+                    Ok((iw, ih)) => {
+                        if let Some(sc) = self.config.scenes.iter_mut().find(|s| s.id == scene_id) {
+                            sc.switch_background_kind(BackgroundKind::Image);
+                            if let BackgroundConfig::Image { path: bg_path, .. } = &mut sc.background
+                            {
+                                *bg_path = ps;
+                            }
+                            sc.sync_background_memory();
+                        }
+                        self.mark_changed(true);
+                        self.set_toast(format!("已应用壁纸 ({iw}×{ih}) 并保存"));
+                    }
+                    Err(err) => {
+                        self.set_toast(format!("壁纸无法读取：{err}"));
+                    }
+                }
+            }
+            FilePickTarget::ReplaceIconSource { scene_id, item_id } => {
+                let ps = path.to_string_lossy().to_string();
+                let new_name = extract_file_icon_rgba(&ps)
+                    .map(|(_, _, _, name)| name)
+                    .unwrap_or_else(|| resolve_desktop_display_name(&ps, None));
+                if let Some(sc) = self.config.scenes.iter_mut().find(|s| s.id == scene_id) {
+                    if let Some(it) = sc.items.iter_mut().find(|i| i.id == item_id) {
+                        if let ItemKind::FakeIcon { label, icon, .. } = &mut it.kind {
+                            *label = new_name.clone();
+                            *icon = IconSource::FilePath { path: ps };
+                        }
+                    }
+                }
+                self.mark_changed(true);
+                self.set_toast(format!("已提取「{new_name}」原生图标"));
+            }
+            FilePickTarget::ReplaceStickerImage { scene_id, item_id } => {
+                let ps = path.to_string_lossy().to_string();
+                match probe_image_info(&ps) {
+                    Ok((iw, ih)) => {
+                        if let Some(sc) = self.config.scenes.iter_mut().find(|s| s.id == scene_id) {
+                            if let Some(it) = sc.items.iter_mut().find(|i| i.id == item_id) {
+                                if let ItemKind::ImageSticker { path: sp, .. } = &mut it.kind {
+                                    *sp = ps;
+                                }
+                            }
+                        }
+                        self.mark_changed(true);
+                        self.set_toast(format!("已更换贴图 ({iw}×{ih})"));
+                    }
+                    Err(err) => {
+                        self.set_toast(format!("贴图无法读取：{err}"));
+                    }
+                }
+            }
+        }
+    }
+
     fn sync_window_theme_and_hwnd(&mut self, ctx: &egui::Context) {
         if self.editor_hwnd == 0 {
             if let Some(h) = find_editor_hwnd() {
@@ -231,8 +342,9 @@ impl DeskCloakApp {
                     ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    bring_editor_to_foreground_on_ui_thread(self.editor_hwnd);
                     self.editor_was_visible = false;
-                    self.affinity_refresh_frames = 3;
+                    self.affinity_refresh_frames = 4;
                     ctx.request_repaint();
                 }
                 TrayEvent::SetEnabled(en) => {
@@ -1000,20 +1112,19 @@ impl DeskCloakApp {
                             .on_hover_text("从桌面选择 .lnk 快捷方式或 .exe（严格保留桌面原名与原生高清图标）")
                             .clicked()
                         {
-                            if let Some(p) = pick_shortcut_or_program_file(self.editor_hwnd) {
-                                self.add_dropped_file(&p, None, false, grid);
-                            }
+                            self.spawn_file_picker(ctx, FilePickTarget::ImportProgram, || {
+                                pick_shortcut_or_program_file(0)
+                            });
                         }
                         ui.end_row();
 
                         if tool_tile_button(ui, &pal, Icon::Image, "图片贴纸", tile_w).clicked() {
-                            if let Some(p) = rfd::FileDialog::new()
-                                .set_title("选择图片或透明 PNG Logo")
-                                .add_filter("图片文件", &["png", "jpg", "jpeg", "webp", "bmp"])
-                                .pick_file()
-                            {
-                                self.add_dropped_file(&p, Some((0.5, 0.45)), false, grid);
-                            }
+                            self.spawn_file_picker(ctx, FilePickTarget::AddImageSticker, || {
+                                rfd::FileDialog::new()
+                                    .set_title("选择图片或透明 PNG Logo")
+                                    .add_filter("图片文件", &["png", "jpg", "jpeg", "webp", "bmp"])
+                                    .pick_file()
+                            });
                         }
                         if tool_tile_button(ui, &pal, Icon::Type, "文字便签", tile_w).clicked() {
                             self.add_item(DesktopItem {
@@ -1370,7 +1481,7 @@ impl DeskCloakApp {
         }
 
         let mut changed = false;
-        let mut toast_after: Option<String> = None;
+        let mut req_pick_wallpaper = false;
 
         match &mut self.config.active_scene_mut().background {
             BackgroundConfig::Solid { color } => {
@@ -1474,23 +1585,7 @@ impl DeskCloakApp {
                 inspector_card(ui, pal, "壁纸文件", |ui| {
                     if secondary_button(ui, pal, "选择本地图片壁纸...", Some(242.0), 32.0).clicked()
                     {
-                        if let Some(p) = rfd::FileDialog::new()
-                            .set_title("选择假桌面壁纸图片")
-                            .add_filter("图片", &["png", "jpg", "jpeg", "webp", "bmp"])
-                            .pick_file()
-                        {
-                            let ps = p.to_string_lossy().to_string();
-                            match probe_image_info(&ps) {
-                                Ok((iw, ih)) => {
-                                    *path = ps;
-                                    changed = true;
-                                    toast_after = Some(format!("已应用壁纸 ({iw}×{ih}) 并保存"));
-                                }
-                                Err(err) => {
-                                    toast_after = Some(format!("壁纸无法读取：{err}"));
-                                }
-                            }
-                        }
+                        req_pick_wallpaper = true;
                     }
                     if !path.is_empty() {
                         ui.add_space(6.0);
@@ -1540,8 +1635,15 @@ impl DeskCloakApp {
         if changed {
             self.mark_changed(true);
         }
-        if let Some(msg) = toast_after {
-            self.set_toast(msg);
+        if req_pick_wallpaper {
+            let scene_id = self.config.active_scene_id.clone();
+            let ctx = ui.ctx().clone();
+            self.spawn_file_picker(&ctx, FilePickTarget::SetWallpaper { scene_id }, || {
+                rfd::FileDialog::new()
+                    .set_title("选择假桌面壁纸图片")
+                    .add_filter("图片", &["png", "jpg", "jpeg", "webp", "bmp"])
+                    .pick_file()
+            });
         }
     }
 
@@ -1564,6 +1666,8 @@ impl DeskCloakApp {
         let mut req_delete = false;
         let mut req_dup = false;
         let mut req_layer: Option<i32> = None;
+        let mut req_pick_icon_file = false;
+        let mut req_pick_sticker_file = false;
 
         if let Some(item) = self
             .config
@@ -1733,15 +1837,7 @@ impl DeskCloakApp {
                         if secondary_button(ui, pal, "从 .lnk / .exe / 图片提取...", Some(242.0), 30.0)
                             .clicked()
                         {
-                            if let Some(p) = pick_shortcut_or_program_file(self.editor_hwnd) {
-                                let ps = p.to_string_lossy().to_string();
-                                let new_name = extract_file_icon_rgba(&ps)
-                                    .map(|(_, _, _, name)| name)
-                                    .unwrap_or_else(|| resolve_desktop_display_name(&ps, None));
-                                *label = new_name;
-                                *icon = IconSource::FilePath { path: ps };
-                                changed = true;
-                            }
+                            req_pick_icon_file = true;
                         }
                     });
                 }
@@ -1755,17 +1851,7 @@ impl DeskCloakApp {
                         if secondary_button(ui, pal, "更换图片 / Logo...", Some(242.0), 30.0)
                             .clicked()
                         {
-                            if let Some(p) = rfd::FileDialog::new()
-                                .set_title("选择贴图文件")
-                                .add_filter("图片", &["png", "jpg", "jpeg", "webp", "bmp"])
-                                .pick_file()
-                            {
-                                let ps = p.to_string_lossy().to_string();
-                                if probe_image_info(&ps).is_ok() {
-                                    *path = ps;
-                                    changed = true;
-                                }
-                            }
+                            req_pick_sticker_file = true;
                         }
                         if !path.is_empty() {
                             ui.add_space(4.0);
@@ -1985,6 +2071,35 @@ impl DeskCloakApp {
 
         if changed {
             self.mark_changed(true);
+        }
+        if req_pick_icon_file {
+            let scene_id = self.config.active_scene_id.clone();
+            let ctx = ui.ctx().clone();
+            self.spawn_file_picker(
+                &ctx,
+                FilePickTarget::ReplaceIconSource {
+                    scene_id,
+                    item_id: sel_id,
+                },
+                || pick_shortcut_or_program_file(0),
+            );
+        }
+        if req_pick_sticker_file {
+            let scene_id = self.config.active_scene_id.clone();
+            let ctx = ui.ctx().clone();
+            self.spawn_file_picker(
+                &ctx,
+                FilePickTarget::ReplaceStickerImage {
+                    scene_id,
+                    item_id: sel_id,
+                },
+                || {
+                    rfd::FileDialog::new()
+                        .set_title("选择贴图文件")
+                        .add_filter("图片", &["png", "jpg", "jpeg", "webp", "bmp"])
+                        .pick_file()
+                },
+            );
         }
         if req_delete {
             self.delete_selected_item();
@@ -2615,7 +2730,13 @@ impl DeskCloakApp {
                     .filter(|(_, t)| t.elapsed() < Duration::from_secs(4))
                     .map(|(msg, _)| msg.as_str());
                 ui.horizontal(|ui| {
-                    if let Some(msg) = active_toast {
+                    if self.pending_file_pick.is_some() {
+                        ui.label(
+                            RichText::new("请在弹出的文件选择窗口中选择文件（不阻塞主界面）…")
+                                .size(12.0)
+                                .color(pal.accent),
+                        );
+                    } else if let Some(msg) = active_toast {
                         ui.label(RichText::new(msg).size(12.0).color(pal.positive));
                     } else {
                         ui.label(
@@ -2708,6 +2829,7 @@ impl eframe::App for DeskCloakApp {
         let st = self.engine.status();
         let monitors = st.monitors;
         let icon_grid = self.current_icon_grid(&monitors, st.desktop_icon_grid_px);
+        self.poll_file_picker(icon_grid);
 
         self.draw_top_bar(ctx, &monitors);
         self.draw_left_panel(ctx, icon_grid);
@@ -3057,6 +3179,7 @@ mod ui_interaction_tests {
             focus_rename_box: false,
             scroll_to_active_scene: false,
             toast_msg: None,
+            pending_file_pick: None,
             ui_shot_path: None,
             ui_shot_frames: 0,
             test_config_path: Some(cfg_path),
