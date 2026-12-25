@@ -113,6 +113,7 @@ pub fn acquire_single_instance_or_activate() -> Option<SingleInstanceGuard> {
 }
 
 /// 通过 AppKit NSApplication.windows 对所有应用窗口设置 NSWindowSharingNone / ReadOnly
+#[allow(clippy::missing_transmute_annotations)]
 pub fn set_window_capture_excluded(_hwnd: isize, excluded: bool) -> bool {
     unsafe {
         let ns_app_cls = objc_getClass(c"NSApplication".as_ptr());
@@ -330,7 +331,6 @@ fn run_live_render_loop(
     status: Arc<Mutex<EngineStatus>>,
 ) {
     let mut renderer = DesktopRenderer::new(shared_font);
-    let mut last_scene: Option<ScenePreset> = None;
     let mut last_sec = 99u32;
     let mut last_min = 99u32;
 
@@ -340,7 +340,7 @@ fn run_live_render_loop(
             .first()
             .map(|m| (m.width.clamp(640, 3840) as u32, m.height.clamp(360, 2160) as u32))
             .unwrap_or((1920, 1080));
-        if cfg.enabled {
+        if cfg.enabled && cfg.sync_live_png {
             let pm = renderer.render_scene(cfg.active_scene(), w, h);
             let rgba = DesktopRenderer::pixmap_to_rgba(&pm);
             let out_path = AppConfig::config_dir().join("live_fake_desktop.png");
@@ -360,7 +360,7 @@ fn run_live_render_loop(
     };
 
     render_once(&mut renderer, &cfg, &status);
-    last_scene = Some(cfg.active_scene().clone());
+    let mut last_scene: Option<ScenePreset> = Some(cfg.active_scene().clone());
 
     loop {
         match cmd_rx.recv_timeout(Duration::from_millis(800)) {

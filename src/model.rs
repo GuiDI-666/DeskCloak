@@ -508,6 +508,124 @@ impl ScenePreset {
         self.bg_memory.record_from(&self.background);
         self.background = self.bg_memory.build_kind(target);
     }
+
+    /// 导出为带版本头的独立方案 JSON（`.dcscene.json`），便于跨设备分享与备份
+    pub fn export_json(&self) -> Result<String, serde_json::Error> {
+        let mut clean = self.clone();
+        clean.sync_background_memory();
+        let bundle = SceneExchangeBundle {
+            format: "deskcloak-scene".into(),
+            schema_version: 1,
+            scene: clean,
+        };
+        serde_json::to_string_pretty(&bundle)
+    }
+
+    /// 从 `.dcscene.json`（或裸 ScenePreset JSON）安全导入，自动去重方案 ID 与全部摆件 ID
+    pub fn import_json(
+        text: &str,
+        alloc_id: &mut impl FnMut() -> u64,
+        existing_scene_ids: &[String],
+    ) -> Result<Self, String> {
+        let mut sc = if let Ok(bundle) = serde_json::from_str::<SceneExchangeBundle>(text) {
+            bundle.scene
+        } else {
+            serde_json::from_str::<ScenePreset>(text)
+                .map_err(|e| format!("方案文件格式无效：{e}"))?
+        };
+
+        if sc.name.trim().is_empty() {
+            sc.name = "导入方案".into();
+        }
+        if sc.id.trim().is_empty() || existing_scene_ids.iter().any(|eid| eid == &sc.id) {
+            let base = if sc.id.trim().is_empty() {
+                "imported_scene"
+            } else {
+                sc.id.trim()
+            };
+            let mut n = 1usize;
+            let mut cand = format!("{base}_import_{n}");
+            while existing_scene_ids.iter().any(|eid| eid == &cand) {
+                n += 1;
+                cand = format!("{base}_import_{n}");
+            }
+            sc.id = cand;
+        }
+        for item in &mut sc.items {
+            item.id = alloc_id();
+        }
+        sc.sync_background_memory();
+        Ok(sc)
+    }
+}
+
+/// 跨设备方案预设导入/导出封装格式（`.dcscene.json`）
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SceneExchangeBundle {
+    pub format: String,
+    pub schema_version: u32,
+    pub scene: ScenePreset,
+}
+
+/// 画布与属性编辑撤销/重做历史栈（保留最近 N 次状态快照，去重相邻无变更状态）
+#[derive(Debug, Clone)]
+pub struct SceneHistory {
+    undo: Vec<ScenePreset>,
+    redo: Vec<ScenePreset>,
+    limit: usize,
+}
+
+impl SceneHistory {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            undo: Vec::new(),
+            redo: Vec::new(),
+            limit: limit.max(1),
+        }
+    }
+
+    /// 在即将修改当前场景前压入旧快照
+    pub fn record(&mut self, before: ScenePreset) {
+        if self.undo.last() == Some(&before) {
+            return;
+        }
+        self.undo.push(before);
+        if self.undo.len() > self.limit {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+    }
+
+    pub fn undo(&mut self, current: ScenePreset) -> Option<ScenePreset> {
+        let prev = self.undo.pop()?;
+        self.redo.push(current);
+        if self.redo.len() > self.limit {
+            self.redo.remove(0);
+        }
+        Some(prev)
+    }
+
+    pub fn redo(&mut self, current: ScenePreset) -> Option<ScenePreset> {
+        let next = self.redo.pop()?;
+        self.undo.push(current);
+        if self.undo.len() > self.limit {
+            self.undo.remove(0);
+        }
+        Some(next)
+    }
+
+    pub fn clear(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
 }
 
 /// 全局应用配置（JSON 持久化）
@@ -1164,5 +1282,60 @@ mod tests {
         let loaded = AppConfig::load_from_path(&path).expect("saved json must stay valid");
         assert!(!loaded.active_scene().name.is_empty());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_scene_export_import_roundtrip_and_id_dedup() {
+        let mut cfg = AppConfig::default();
+        let exported = cfg.active_scene().export_json().expect("export json");
+        assert!(exported.contains("\"deskcloak-scene\""));
+
+        let existing_ids: Vec<String> = cfg.scenes.iter().map(|s| s.id.clone()).collect();
+        let imported = ScenePreset::import_json(&exported, &mut || cfg.alloc_id(), &existing_ids)
+            .expect("import json");
+        assert_ne!(imported.id, "clean_desk", "imported scene id must avoid collision");
+        assert_eq!(imported.name, "极简清净桌面");
+        assert_eq!(imported.items.len(), cfg.active_scene().items.len());
+        // 每个导入摆件都获得了全新唯一 ID（>= 100）
+        assert!(imported.items.iter().all(|it| it.id >= 100));
+    }
+
+    #[test]
+    fn test_scene_history_undo_redo_and_capacity() {
+        let mut history = SceneHistory::new(3);
+        let base = AppConfig::default().active_scene().clone();
+        let mut s1 = base.clone();
+        s1.name = "第1步".into();
+        let mut s2 = base.clone();
+        s2.name = "第2步".into();
+        let mut s3 = base.clone();
+        s3.name = "第3步".into();
+        let mut s4 = base.clone();
+        s4.name = "第4步".into();
+
+        history.record(base.clone());
+        history.record(base.clone()); // 连续重复不入栈
+        history.record(s1.clone());
+        history.record(s2.clone());
+        history.record(s3.clone()); // 超出容量 3，挤出最早的 base
+        assert!(history.can_undo());
+        assert!(!history.can_redo());
+
+        let cur = history.undo(s4.clone()).expect("undo to s3");
+        assert_eq!(cur.name, "第3步");
+        assert!(history.can_redo());
+        let cur = history.undo(cur).expect("undo to s2");
+        assert_eq!(cur.name, "第2步");
+        let cur = history.undo(cur).expect("undo to s1");
+        assert_eq!(cur.name, "第1步");
+        assert!(history.undo(cur.clone()).is_none(), "capacity 3 evicted base");
+
+        let cur = history.redo(cur).expect("redo to s2");
+        assert_eq!(cur.name, "第2步");
+        let cur = history.redo(cur).expect("redo to s3");
+        assert_eq!(cur.name, "第3步");
+        let cur = history.redo(cur).expect("redo to s4");
+        assert_eq!(cur.name, "第4步");
+        assert!(!history.can_redo());
     }
 }

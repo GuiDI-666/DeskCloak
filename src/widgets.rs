@@ -156,6 +156,10 @@ pub enum Icon {
     Power,
     Sun,
     Moon,
+    Undo,
+    Redo,
+    Shield,
+    Monitor,
 }
 
 pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -447,6 +451,81 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             }
             painter.add(Shape::line(inner, st));
         }
+        Icon::Undo => {
+            // 简洁左弯撤销箭头
+            painter.line_segment(
+                [Pos2::new(c.x - s * 0.82, c.y - s * 0.2), Pos2::new(c.x - s * 0.32, c.y - s * 0.72)],
+                st,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x - s * 0.82, c.y - s * 0.2), Pos2::new(c.x - s * 0.32, c.y + s * 0.3)],
+                st,
+            );
+            let arc = vec![
+                Pos2::new(c.x - s * 0.78, c.y - s * 0.2),
+                Pos2::new(c.x + s * 0.28, c.y - s * 0.2),
+                Pos2::new(c.x + s * 0.72, c.y + s * 0.05),
+                Pos2::new(c.x + s * 0.78, c.y + s * 0.45),
+                Pos2::new(c.x + s * 0.42, c.y + s * 0.76),
+                Pos2::new(c.x - s * 0.2, c.y + s * 0.76),
+            ];
+            painter.add(Shape::line(arc, st));
+        }
+        Icon::Redo => {
+            // 简洁右弯重做箭头
+            painter.line_segment(
+                [Pos2::new(c.x + s * 0.82, c.y - s * 0.2), Pos2::new(c.x + s * 0.32, c.y - s * 0.72)],
+                st,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x + s * 0.82, c.y - s * 0.2), Pos2::new(c.x + s * 0.32, c.y + s * 0.3)],
+                st,
+            );
+            let arc = vec![
+                Pos2::new(c.x + s * 0.78, c.y - s * 0.2),
+                Pos2::new(c.x - s * 0.28, c.y - s * 0.2),
+                Pos2::new(c.x - s * 0.72, c.y + s * 0.05),
+                Pos2::new(c.x - s * 0.78, c.y + s * 0.45),
+                Pos2::new(c.x - s * 0.42, c.y + s * 0.76),
+                Pos2::new(c.x + s * 0.2, c.y + s * 0.76),
+            ];
+            painter.add(Shape::line(arc, st));
+        }
+        Icon::Shield => {
+            // 系统兼容与诊断盾牌图标
+            let pts = vec![
+                Pos2::new(c.x, c.y - s * 0.92),
+                Pos2::new(c.x + s * 0.78, c.y - s * 0.56),
+                Pos2::new(c.x + s * 0.72, c.y + s * 0.16),
+                Pos2::new(c.x, c.y + s * 0.92),
+                Pos2::new(c.x - s * 0.72, c.y + s * 0.16),
+                Pos2::new(c.x - s * 0.78, c.y - s * 0.56),
+                Pos2::new(c.x, c.y - s * 0.92),
+            ];
+            painter.add(Shape::line(pts, st));
+            // 盾内短勾
+            let chk = vec![
+                Pos2::new(c.x - s * 0.32, c.y + s * 0.02),
+                Pos2::new(c.x - s * 0.06, c.y + s * 0.28),
+                Pos2::new(c.x + s * 0.38, c.y - s * 0.22),
+            ];
+            painter.add(Shape::line(chk, st));
+        }
+        Icon::Monitor => {
+            let scr = Rect::from_min_max(
+                Pos2::new(c.x - s * 0.92, c.y - s * 0.75),
+                Pos2::new(c.x + s * 0.92, c.y + s * 0.38),
+            );
+            painter.rect_stroke(scr, CornerRadius::same(2), st, StrokeKind::Middle);
+            painter.line_segment(
+                [Pos2::new(c.x, c.y + s * 0.38), Pos2::new(c.x, c.y + s * 0.8)],
+                st,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x - s * 0.48, c.y + s * 0.8), Pos2::new(c.x + s * 0.48, c.y + s * 0.8)],
+                st,
+            );
+        }
     }
 }
 
@@ -516,9 +595,24 @@ pub fn icon_button(
     hover_tint: Color32,
     tooltip: &str,
 ) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
-    let hovered = resp.hovered();
-    let active = resp.is_pointer_button_down_on();
+    icon_button_enabled(ui, pal, icon, size, true, tint, hover_tint, tooltip)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn icon_button_enabled(
+    ui: &mut Ui,
+    pal: &ThemePalette,
+    icon: Icon,
+    size: f32,
+    enabled: bool,
+    tint: Color32,
+    hover_tint: Color32,
+    tooltip: &str,
+) -> Response {
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), sense);
+    let hovered = enabled && resp.hovered();
+    let active = enabled && resp.is_pointer_button_down_on();
     if active {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(6), pal.bg_active);
@@ -526,7 +620,13 @@ pub fn icon_button(
         ui.painter()
             .rect_filled(rect, CornerRadius::same(6), pal.bg_hover);
     }
-    let col = if hovered || active { hover_tint } else { tint };
+    let col = if !enabled {
+        Color32::from_rgba_unmultiplied(pal.text_muted.r(), pal.text_muted.g(), pal.text_muted.b(), 110)
+    } else if hovered || active {
+        hover_tint
+    } else {
+        tint
+    };
     paint_icon(ui.painter(), rect.shrink(size * 0.14), icon, col);
     resp.on_hover_text(tooltip)
 }

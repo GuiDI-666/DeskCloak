@@ -1,17 +1,18 @@
 use crate::model::{
     AppConfig, BackgroundConfig, BackgroundKind, BuiltinIcon, DesktopIconGrid, DesktopItem,
-    IconSource, ItemKind, LocalViewMode, ScenePreset, UiTheme, WallpaperFit,
+    IconSource, ItemKind, LocalViewMode, SceneHistory, ScenePreset, UiTheme, WallpaperFit,
 };
 use crate::platform::{
     apply_window_titlebar_theme, bring_editor_to_foreground_on_ui_thread,
     capture_monitor_as_recorder, capture_window_rgba, find_editor_hwnd, is_window_visible,
-    set_window_capture_excluded, MonitorInfo, OverlayEngineHandle, TrayEvent,
+    open_directory_in_file_manager, set_window_capture_excluded, EngineStatus, MonitorInfo,
+    OverlayEngineHandle, TrayEvent,
 };
 use crate::renderer::{probe_image_info, DesktopRenderer};
 use crate::widgets::{
-    custom_slider, gradient_swatch_card, icon_button, inspector_card, paint_brand_mark, paint_icon,
-    primary_button, secondary_button, segmented_control, toggle_switch, tool_tile_button, Icon,
-    ThemePalette,
+    custom_slider, gradient_swatch_card, icon_button, icon_button_enabled, inspector_card,
+    paint_brand_mark, paint_icon, primary_button, secondary_button, segmented_control,
+    toggle_switch, tool_tile_button, Icon, ThemePalette,
 };
 use crate::icons::{
     extract_file_icon_rgba, pick_shortcut_or_program_file, resolve_desktop_display_name,
@@ -31,6 +32,9 @@ enum FilePickTarget {
     SetWallpaper { scene_id: String },
     ReplaceIconSource { scene_id: String, item_id: u64 },
     ReplaceStickerImage { scene_id: String, item_id: u64 },
+    ImportScenePreset,
+    ExportScenePreset { scene: ScenePreset },
+    ExportDesktopPng { scene: ScenePreset, width: u32, height: u32 },
 }
 
 #[derive(Clone, Copy)]
@@ -80,6 +84,12 @@ pub struct DeskCloakApp {
     verify_tex: Option<TextureHandle>,
     verify_msg: String,
 
+    show_compat_modal: bool,
+    show_projection_viewport: bool,
+    history: SceneHistory,
+    drag_start_snapshot: Option<ScenePreset>,
+    last_inspector_edit_at: Option<Instant>,
+
     renaming_scene: bool,
     focus_rename_box: bool,
     scroll_to_active_scene: bool,
@@ -108,6 +118,8 @@ impl DeskCloakApp {
         } else {
             None
         };
+        let initial_compat_modal =
+            ui_shot_path.is_some() && std::env::args().any(|a| a == "--shot-compat");
         let initial_theme = config.ui_theme;
 
         Self {
@@ -138,6 +150,11 @@ impl DeskCloakApp {
             show_verify_modal: false,
             verify_tex: None,
             verify_msg: String::new(),
+            show_compat_modal: initial_compat_modal,
+            show_projection_viewport: false,
+            history: SceneHistory::new(50),
+            drag_start_snapshot: None,
+            last_inspector_edit_at: None,
             renaming_scene: false,
             focus_rename_box: false,
             scroll_to_active_scene: false,
@@ -193,6 +210,64 @@ impl DeskCloakApp {
         self.toast_msg = Some((msg.into(), Instant::now()));
     }
 
+    fn record_undo_snapshot(&mut self) {
+        let snap = self.config.active_scene().clone();
+        self.history.record(snap);
+    }
+
+    fn record_inspector_before_snapshot(&mut self, before: ScenePreset) {
+        let should_push = self
+            .last_inspector_edit_at
+            .map(|t| t.elapsed() >= Duration::from_millis(600))
+            .unwrap_or(true);
+        if should_push {
+            self.history.record(before);
+        }
+        self.last_inspector_edit_at = Some(Instant::now());
+    }
+
+    fn perform_undo(&mut self) {
+        let current = self.config.active_scene().clone();
+        if let Some(prev) = self.history.undo(current) {
+            *self.config.active_scene_mut() = prev;
+            if let Some(sel) = self.selected_item_id {
+                if !self
+                    .config
+                    .active_scene()
+                    .items
+                    .iter()
+                    .any(|it| it.id == sel)
+                {
+                    self.selected_item_id = None;
+                }
+            }
+            self.last_inspector_edit_at = None;
+            self.mark_changed(true);
+            self.set_toast("已撤销上一步编辑");
+        }
+    }
+
+    fn perform_redo(&mut self) {
+        let current = self.config.active_scene().clone();
+        if let Some(next) = self.history.redo(current) {
+            *self.config.active_scene_mut() = next;
+            if let Some(sel) = self.selected_item_id {
+                if !self
+                    .config
+                    .active_scene()
+                    .items
+                    .iter()
+                    .any(|it| it.id == sel)
+                {
+                    self.selected_item_id = None;
+                }
+            }
+            self.last_inspector_edit_at = None;
+            self.mark_changed(true);
+            self.set_toast("已重做编辑");
+        }
+    }
+
     /// 在独立 STA 后台线程打开文件选择框，绝不在 eframe::update 主循环中同步阻塞，
     /// 避免第三方外壳扩展（如 360/云盘）或未设父窗口的模态对话框引发主窗口假死。
     fn spawn_file_picker<F>(&mut self, ctx: &egui::Context, target: FilePickTarget, picker: F)
@@ -240,6 +315,9 @@ impl DeskCloakApp {
                 let ps = path.to_string_lossy().to_string();
                 match probe_image_info(&ps) {
                     Ok((iw, ih)) => {
+                        if self.config.active_scene_id == scene_id {
+                            self.record_undo_snapshot();
+                        }
                         if let Some(sc) = self.config.scenes.iter_mut().find(|s| s.id == scene_id) {
                             sc.switch_background_kind(BackgroundKind::Image);
                             if let BackgroundConfig::Image { path: bg_path, .. } = &mut sc.background
@@ -261,6 +339,9 @@ impl DeskCloakApp {
                 let new_name = extract_file_icon_rgba(&ps)
                     .map(|(_, _, _, name)| name)
                     .unwrap_or_else(|| resolve_desktop_display_name(&ps, None));
+                if self.config.active_scene_id == scene_id {
+                    self.record_undo_snapshot();
+                }
                 if let Some(sc) = self.config.scenes.iter_mut().find(|s| s.id == scene_id) {
                     if let Some(it) = sc.items.iter_mut().find(|i| i.id == item_id) {
                         if let ItemKind::FakeIcon { label, icon, .. } = &mut it.kind {
@@ -276,6 +357,9 @@ impl DeskCloakApp {
                 let ps = path.to_string_lossy().to_string();
                 match probe_image_info(&ps) {
                     Ok((iw, ih)) => {
+                        if self.config.active_scene_id == scene_id {
+                            self.record_undo_snapshot();
+                        }
                         if let Some(sc) = self.config.scenes.iter_mut().find(|s| s.id == scene_id) {
                             if let Some(it) = sc.items.iter_mut().find(|i| i.id == item_id) {
                                 if let ItemKind::ImageSticker { path: sp, .. } = &mut it.kind {
@@ -289,6 +373,60 @@ impl DeskCloakApp {
                     Err(err) => {
                         self.set_toast(format!("贴图无法读取：{err}"));
                     }
+                }
+            }
+            FilePickTarget::ImportScenePreset => match std::fs::read_to_string(&path) {
+                Ok(text) => {
+                    let existing_ids: Vec<String> =
+                        self.config.scenes.iter().map(|s| s.id.clone()).collect();
+                    match ScenePreset::import_json(
+                        &text,
+                        &mut || self.config.alloc_id(),
+                        &existing_ids,
+                    ) {
+                        Ok(sc) => {
+                            let new_id = sc.id.clone();
+                            let new_name = sc.name.clone();
+                            self.config.scenes.push(sc);
+                            self.config.active_scene_id = new_id;
+                            self.selected_item_id = None;
+                            self.renaming_scene = false;
+                            self.scroll_to_active_scene = true;
+                            self.history.clear();
+                            self.mark_changed(true);
+                            self.set_toast(format!("已导入假桌面方案「{new_name}」"));
+                        }
+                        Err(e) => self.set_toast(format!("导入方案失败：{e}")),
+                    }
+                }
+                Err(e) => self.set_toast(format!("无法读取方案文件：{e}")),
+            },
+            FilePickTarget::ExportScenePreset { scene } => match scene.export_json() {
+                Ok(json) => match std::fs::write(&path, json) {
+                    Ok(()) => self.set_toast(format!(
+                        "已导出方案至 {}",
+                        path.file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("方案文件")
+                    )),
+                    Err(e) => self.set_toast(format!("导出方案写入失败：{e}")),
+                },
+                Err(e) => self.set_toast(format!("序列化方案失败：{e}")),
+            },
+            FilePickTarget::ExportDesktopPng {
+                scene,
+                width,
+                height,
+            } => {
+                let pm = self.preview_renderer.render_scene(&scene, width, height);
+                let rgba = DesktopRenderer::pixmap_to_rgba(&pm);
+                if let Some(img) = image::RgbaImage::from_raw(width, height, rgba) {
+                    match img.save(&path) {
+                        Ok(()) => self.set_toast(format!("已导出 {width}×{height} 高清假桌面 PNG")),
+                        Err(e) => self.set_toast(format!("导出 PNG 失败：{e}")),
+                    }
+                } else {
+                    self.set_toast("生成 PNG 缓冲失败");
                 }
             }
         }
@@ -363,8 +501,11 @@ impl DeskCloakApp {
                 TrayEvent::SwitchScene(id) => {
                     if self.config.switch_scene(&id) {
                         self.selected_item_id = None;
+                        self.history.clear();
                         self.preview_dirty = true;
+                        let name = self.config.active_scene().name.clone();
                         self.save_config_now();
+                        self.set_toast(format!("已切换至方案「{name}」"));
                     }
                 }
                 TrayEvent::QuitApp => {
@@ -462,6 +603,7 @@ impl DeskCloakApp {
     }
 
     fn add_item(&mut self, mut item: DesktopItem) {
+        self.record_undo_snapshot();
         let id = self.config.alloc_id();
         item.id = id;
         self.config.active_scene_mut().items.push(item);
@@ -489,6 +631,7 @@ impl DeskCloakApp {
                 self.set_toast(format!("壁纸加载失败：{err}"));
                 return;
             }
+            self.record_undo_snapshot();
             let sc = self.config.active_scene_mut();
             sc.switch_background_kind(BackgroundKind::Image);
             if let BackgroundConfig::Image { path, .. } = &mut sc.background {
@@ -563,6 +706,7 @@ impl DeskCloakApp {
 
     fn delete_selected_item(&mut self) {
         if let Some(id) = self.selected_item_id.take() {
+            self.record_undo_snapshot();
             self.config
                 .active_scene_mut()
                 .items
@@ -590,10 +734,18 @@ impl DeskCloakApp {
     }
 
     fn move_item_layer(&mut self, id: u64, delta: i32) {
-        let items = &mut self.config.active_scene_mut().items;
-        if let Some(idx) = items.iter().position(|it| it.id == id) {
-            let target = (idx as i32 + delta).clamp(0, (items.len() as i32) - 1) as usize;
+        let len = self.config.active_scene().items.len();
+        if let Some(idx) = self
+            .config
+            .active_scene()
+            .items
+            .iter()
+            .position(|it| it.id == id)
+        {
+            let target = (idx as i32 + delta).clamp(0, (len as i32) - 1) as usize;
             if target != idx {
+                self.record_undo_snapshot();
+                let items = &mut self.config.active_scene_mut().items;
                 let el = items.remove(idx);
                 items.insert(target, el);
                 self.mark_changed(true);
@@ -756,6 +908,26 @@ impl DeskCloakApp {
                             self.save_config_now();
                         }
 
+                        // 系统兼容、热键、方案分享与通用投影诊断面板入口
+                        let diag_active = self.show_compat_modal || self.show_projection_viewport;
+                        if icon_button(
+                            ui,
+                            &pal,
+                            Icon::Shield,
+                            30.0,
+                            if diag_active {
+                                pal.accent
+                            } else {
+                                pal.text_secondary
+                            },
+                            pal.text_primary,
+                            "系统兼容与诊断 · 独立投影模式 · 方案导入导出",
+                        )
+                        .clicked()
+                        {
+                            self.show_compat_modal = !self.show_compat_modal;
+                        }
+
                         ui.add_space(2.0);
 
                         if primary_button(ui, &pal, Some(Icon::Camera), "验证录屏视角", 32.0)
@@ -844,6 +1016,8 @@ impl DeskCloakApp {
                             self.config.scenes.push(sc);
                             self.config.active_scene_id = id;
                             self.selected_item_id = None;
+                            self.history.clear();
+                            self.last_inspector_edit_at = None;
                             // 自动弹出顶部完整命名框并把新方案滚进列表可视区
                             self.renaming_scene = true;
                             self.focus_rename_box = true;
@@ -871,6 +1045,8 @@ impl DeskCloakApp {
                             self.config.scenes.push(copy);
                             self.config.active_scene_id = id;
                             self.renaming_scene = false;
+                            self.history.clear();
+                            self.last_inspector_edit_at = None;
                             self.scroll_to_active_scene = true;
                             self.mark_changed(true);
                         }
@@ -1057,6 +1233,8 @@ impl DeskCloakApp {
                     if self.config.switch_scene(&id) {
                         self.selected_item_id = None;
                         self.renaming_scene = false;
+                        self.history.clear();
+                        self.last_inspector_edit_at = None;
                         let name = self.config.active_scene().name.clone();
                         self.mark_changed(true);
                         self.set_toast(format!("已切换至方案「{name}」"));
@@ -1068,6 +1246,8 @@ impl DeskCloakApp {
                         self.config.active_scene_id = self.config.scenes[0].id.clone();
                     }
                     self.selected_item_id = None;
+                    self.history.clear();
+                    self.last_inspector_edit_at = None;
                     self.mark_changed(true);
                 }
 
@@ -1388,6 +1568,7 @@ impl DeskCloakApp {
                     self.selected_item_id = Some(id);
                 }
                 if let Some(id) = toggle_vis {
+                    self.record_undo_snapshot();
                     if let Some(it) = self
                         .config
                         .active_scene_mut()
@@ -1403,6 +1584,7 @@ impl DeskCloakApp {
                     self.move_item_layer(id, d);
                 }
                 if let Some(id) = del_id {
+                    self.record_undo_snapshot();
                     if self.selected_item_id == Some(id) {
                         self.selected_item_id = None;
                     }
@@ -1452,6 +1634,7 @@ impl DeskCloakApp {
     }
 
     fn draw_background_inspector(&mut self, ui: &mut Ui, pal: &ThemePalette) {
+        let before_scene = self.config.active_scene().clone();
         ui.label(
             RichText::new("壁纸与背景")
                 .size(14.5)
@@ -1476,6 +1659,7 @@ impl DeskCloakApp {
             ],
             32.0,
         ) {
+            self.history.record(before_scene.clone());
             self.config.active_scene_mut().switch_background_kind(cur_kind);
             self.mark_changed(true);
         }
@@ -1633,6 +1817,7 @@ impl DeskCloakApp {
         }
 
         if changed {
+            self.record_inspector_before_snapshot(before_scene);
             self.mark_changed(true);
         }
         if req_pick_wallpaper {
@@ -1648,6 +1833,7 @@ impl DeskCloakApp {
     }
 
     fn draw_item_inspector(&mut self, ui: &mut Ui, pal: &ThemePalette, sel_id: u64) {
+        let before_scene = self.config.active_scene().clone();
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("摆件属性")
@@ -2070,6 +2256,7 @@ impl DeskCloakApp {
         }
 
         if changed {
+            self.record_inspector_before_snapshot(before_scene);
             self.mark_changed(true);
         }
         if req_pick_icon_file {
@@ -2140,10 +2327,10 @@ impl DeskCloakApp {
                 ui.horizontal(|ui| {
                     let res_str = active_mon
                         .as_ref()
-                        .map(|m| format!("{} × {}", m.width, m.height))
-                        .unwrap_or_else(|| "1920 × 1080".into());
+                        .map(|m| format!("{}×{}", m.width, m.height))
+                        .unwrap_or_else(|| "1920×1080".into());
                     ui.label(
-                        RichText::new("录屏输出监视画布")
+                        RichText::new("假桌面画布")
                             .size(13.5)
                             .strong()
                             .color(pal.text_primary),
@@ -2184,25 +2371,59 @@ impl DeskCloakApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.spacing_mut().item_spacing.x = 5.0;
                         if toggle_switch(ui, &pal, &mut self.config.snap_to_grid, pal.accent)
                             .changed()
                         {
                             self.save_config_now();
                         }
                         ui.label(
-                            RichText::new("自动吸附网格")
-                                .size(12.5)
+                            RichText::new("网格吸附")
+                                .size(12.0)
                                 .color(pal.text_secondary),
                         );
                         top_divider(ui, &pal);
-                        if secondary_button(ui, &pal, "整理图标", Some(74.0), 26.0)
-                            .on_hover_text("按 Windows 原生桌面顺序（从上到下纵向排满换列）自动排齐全部假图标")
+                        if secondary_button(ui, &pal, "整理图标", Some(64.0), 25.0)
+                            .on_hover_text("按原生桌面顺序（从上到下纵向排满换列）自动排齐全部假图标")
                             .clicked()
                         {
+                            self.record_undo_snapshot();
                             grid.auto_arrange_icons(&mut self.config.active_scene_mut().items);
                             self.mark_changed(true);
-                            self.set_toast("已按 Windows 原生桌面网格整齐排列图标");
+                            self.set_toast("已按原生桌面网格整齐排列图标");
+                        }
+                        top_divider(ui, &pal);
+                        let can_redo = self.history.can_redo();
+                        if icon_button_enabled(
+                            ui,
+                            &pal,
+                            Icon::Redo,
+                            24.0,
+                            can_redo,
+                            pal.text_secondary,
+                            pal.text_primary,
+                            "重做 (Ctrl+Y / Ctrl+Shift+Z)",
+                        )
+                        .clicked()
+                            && can_redo
+                        {
+                            self.perform_redo();
+                        }
+                        let can_undo = self.history.can_undo();
+                        if icon_button_enabled(
+                            ui,
+                            &pal,
+                            Icon::Undo,
+                            24.0,
+                            can_undo,
+                            pal.text_secondary,
+                            pal.text_primary,
+                            "撤销 (Ctrl+Z)",
+                        )
+                        .clicked()
+                            && can_undo
+                        {
+                            self.perform_undo();
                         }
                     });
                 });
@@ -2421,6 +2642,7 @@ impl DeskCloakApp {
                         }
 
                         if let Some((id, orig_w, orig_h)) = hit_resize {
+                            self.drag_start_snapshot = Some(self.config.active_scene().clone());
                             self.drag_mode = Some(DragMode::Resize {
                                 item_id: id,
                                 start_x: norm_x,
@@ -2440,6 +2662,8 @@ impl DeskCloakApp {
                             if let Some((id, ix, iy, locked, is_icon)) = hit {
                                 self.selected_item_id = Some(id);
                                 if !locked {
+                                    self.drag_start_snapshot =
+                                        Some(self.config.active_scene().clone());
                                     self.drag_mode = Some(DragMode::Move {
                                         item_id: id,
                                         offset_x: norm_x - ix,
@@ -2639,6 +2863,11 @@ impl DeskCloakApp {
                     self.drag_target_slot = None;
                     self.snap_guide_x = None;
                     self.snap_guide_y = None;
+                    if let Some(before) = self.drag_start_snapshot.take() {
+                        if &before != self.config.active_scene() {
+                            self.history.record(before);
+                        }
+                    }
                     self.push_to_engine_now();
                     self.save_config_now();
                 }
@@ -2680,6 +2909,22 @@ impl DeskCloakApp {
                     );
                 }
 
+                if !ctx.wants_keyboard_input() {
+                    let (want_undo, want_redo) = ctx.input(|i| {
+                        let cmd = i.modifiers.command || i.modifiers.ctrl;
+                        let z = i.key_pressed(egui::Key::Z);
+                        let y = i.key_pressed(egui::Key::Y);
+                        let undo = cmd && !i.modifiers.shift && z;
+                        let redo = cmd && (y || (i.modifiers.shift && z));
+                        (undo, redo)
+                    });
+                    if want_undo {
+                        self.perform_undo();
+                    } else if want_redo {
+                        self.perform_redo();
+                    }
+                }
+
                 if !ctx.wants_keyboard_input() && self.selected_item_id.is_some() {
                     let (del, dup, dx, dy) = ctx.input(|i| {
                         let step = if i.modifiers.shift { 0.02 } else { 0.004 };
@@ -2698,7 +2943,8 @@ impl DeskCloakApp {
                             dy += step;
                         }
                         let del = i.key_pressed(egui::Key::Delete);
-                        let dup = i.modifiers.ctrl && i.key_pressed(egui::Key::D);
+                        let dup = (i.modifiers.command || i.modifiers.ctrl)
+                            && i.key_pressed(egui::Key::D);
                         (del, dup, dx, dy)
                     });
                     if del {
@@ -2707,6 +2953,8 @@ impl DeskCloakApp {
                         self.duplicate_selected_item();
                     } else if dx != 0.0 || dy != 0.0 {
                         if let Some(id) = self.selected_item_id {
+                            let before = self.config.active_scene().clone();
+                            let mut moved = false;
                             if let Some(it) = self
                                 .config
                                 .active_scene_mut()
@@ -2716,6 +2964,10 @@ impl DeskCloakApp {
                             {
                                 it.x = (it.x + dx).clamp(0.0, (1.0 - it.w).max(0.0));
                                 it.y = (it.y + dy).clamp(0.0, (1.0 - it.h).max(0.0));
+                                moved = true;
+                            }
+                            if moved {
+                                self.record_inspector_before_snapshot(before);
                                 self.mark_changed(true);
                             }
                         }
@@ -2739,15 +2991,45 @@ impl DeskCloakApp {
                     } else if let Some(msg) = active_toast {
                         ui.label(RichText::new(msg).size(12.0).color(pal.positive));
                     } else {
+                        let hk_tag = if st.hotkeys_registered {
+                            " · 热键就绪"
+                        } else {
+                            ""
+                        };
                         ui.label(
                             RichText::new(format!(
-                                "{} · 已护航 {} 块屏幕",
+                                "{} · 已护航 {} 块屏幕{hk_tag}",
                                 st.desktop_desc, st.active_overlay_count
                             ))
                             .size(12.0)
                             .color(pal.text_muted),
                         );
                     }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let badge_label = if self.show_projection_viewport {
+                            "投影输出中 · 诊断"
+                        } else {
+                            "兼容与诊断"
+                        };
+                        let resp = ui
+                            .add(
+                                egui::Label::new(
+                                    RichText::new(badge_label)
+                                        .size(11.5)
+                                        .color(if self.show_projection_viewport {
+                                            pal.positive
+                                        } else {
+                                            pal.accent
+                                        }),
+                                )
+                                .sense(Sense::click()),
+                            )
+                            .on_hover_text("查看系统版本与能力矩阵、全局快捷键、独立投影输出与方案导入导出");
+                        if resp.clicked() {
+                            self.show_compat_modal = true;
+                        }
+                    });
                 });
             });
     }
@@ -2798,6 +3080,445 @@ impl DeskCloakApp {
             });
         self.show_verify_modal = open;
     }
+
+    // =========================================================================
+    // 系统兼容与诊断弹窗（跨平台能力矩阵、快捷键、通用投影模式、方案导入导出）
+    // =========================================================================
+    fn draw_compat_modal(&mut self, ctx: &egui::Context, st: &EngineStatus) {
+        if !self.show_compat_modal {
+            return;
+        }
+        let pal = self.palette();
+        let mut open = self.show_compat_modal;
+        let mut req_export_scene = false;
+        let mut req_import_scene = false;
+        let mut req_export_png = false;
+        let mut req_copy_diag = false;
+        let mut cfg_changed = false;
+
+        let max_body_h = (ctx.screen_rect().height() - 110.0).clamp(260.0, 520.0);
+
+        egui::Window::new("系统兼容与诊断")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(564.0)
+            .max_width(580.0)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .frame(
+                Frame::new()
+                    .fill(pal.bg_panel)
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::same(12))
+                    .stroke(Stroke::new(1.0_f32, pal.border_strong)),
+            )
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(max_body_h)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 8.0;
+
+                        // 卡片 1：运行环境与能力矩阵
+                        inspector_card(ui, &pal, "运行环境与能力矩阵", |ui| {
+                            egui::Grid::new("compat_env_grid")
+                                .num_columns(2)
+                                .spacing([12.0, 3.0])
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("操作系统").size(12.0).color(pal.text_muted),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} · {}",
+                                            st.os_env.os_name, st.os_env.desktop_env
+                                        ))
+                                        .size(12.0)
+                                        .strong()
+                                        .color(pal.text_primary),
+                                    );
+                                    ui.end_row();
+
+                                    ui.label(
+                                        RichText::new("桌面拓扑").size(12.0).color(pal.text_muted),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} · {} 块屏 · 网格 {}×{}px",
+                                            st.desktop_desc,
+                                            st.monitors.len(),
+                                            st.desktop_icon_grid_px.0,
+                                            st.desktop_icon_grid_px.1
+                                        ))
+                                        .size(12.0)
+                                        .color(pal.text_secondary),
+                                    );
+                                    ui.end_row();
+                                });
+
+                            ui.add_space(6.0);
+                            let caps = &st.capabilities;
+                            let cap_items = [
+                                ("零切换双视角隐身", caps.native_dual_view_stealth),
+                                ("控制台反录屏保护", caps.capture_excluded_console),
+                                ("原生托盘与重启自愈", caps.native_system_tray),
+                                ("系统级全局快捷键", caps.global_hotkeys),
+                                ("独立假桌面投影窗口", caps.standalone_projection_window),
+                                ("OBS 实时 PNG 联动", caps.live_png_export_bridge),
+                            ];
+                            egui::Grid::new("compat_caps_grid")
+                                .num_columns(2)
+                                .spacing([16.0, 4.0])
+                                .show(ui, |ui| {
+                                    for (idx, (label, ok)) in cap_items.iter().enumerate() {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 5.0;
+                                            let (dot_r, _) = ui.allocate_exact_size(
+                                                Vec2::splat(7.0),
+                                                Sense::hover(),
+                                            );
+                                            ui.painter().circle_filled(
+                                                dot_r.center(),
+                                                3.2,
+                                                if *ok { pal.positive } else { pal.text_muted },
+                                            );
+                                            ui.label(
+                                                RichText::new(*label).size(12.0).color(if *ok {
+                                                    pal.text_primary
+                                                } else {
+                                                    pal.text_muted
+                                                }),
+                                            );
+                                            ui.label(
+                                                RichText::new(if *ok { "支持" } else { "已降级" })
+                                                    .size(11.0)
+                                                    .color(if *ok {
+                                                        pal.positive
+                                                    } else {
+                                                        pal.text_muted
+                                                    }),
+                                            );
+                                        });
+                                        if idx % 2 == 1 {
+                                            ui.end_row();
+                                        }
+                                    }
+                                });
+
+                            if !caps.notes.is_empty() {
+                                ui.add_space(4.0);
+                                for note in &caps.notes {
+                                    ui.label(
+                                        RichText::new(format!("• {note}"))
+                                            .size(11.0)
+                                            .color(pal.text_muted),
+                                    );
+                                }
+                            }
+                        });
+
+                        // 卡片 2：跨平台兼容输出与全局热键
+                        inspector_card(ui, &pal, "跨平台兼容输出与全局热键", |ui| {
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        let (ir, _) = ui
+                                            .allocate_exact_size(Vec2::splat(15.0), Sense::hover());
+                                        paint_icon(
+                                            ui.painter(),
+                                            ir,
+                                            Icon::Monitor,
+                                            if self.show_projection_viewport {
+                                                pal.positive
+                                            } else {
+                                                pal.text_secondary
+                                            },
+                                        );
+                                        ui.label(
+                                            RichText::new(
+                                                "独立假桌面投影窗口（全平台 OBS 窗口采集）",
+                                            )
+                                            .size(12.0)
+                                            .color(pal.text_primary),
+                                        );
+                                    });
+                                    ui.label(
+                                        RichText::new(
+                                            "适配 macOS / Linux Wayland / 老版 Win10，可在 OBS 中选择窗口采集",
+                                        )
+                                        .size(11.0)
+                                        .color(pal.text_muted),
+                                    );
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        toggle_switch(
+                                            ui,
+                                            &pal,
+                                            &mut self.show_projection_viewport,
+                                            pal.positive,
+                                        );
+                                    },
+                                );
+                            });
+
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                let hk_state = if !st.capabilities.global_hotkeys {
+                                    "当前平台不支持系统级全局热键"
+                                } else if !self.config.global_hotkeys_enabled {
+                                    "已关闭"
+                                } else if st.hotkeys_registered {
+                                    "已注册：Ctrl+Alt+Shift+D 开关隐身 · Ctrl+Alt+Shift+N 切方案"
+                                } else {
+                                    "等待注册或热键被其他软件占用"
+                                };
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new("系统级全局快捷键")
+                                            .size(12.0)
+                                            .color(pal.text_primary),
+                                    );
+                                    ui.label(
+                                        RichText::new(hk_state).size(11.0).color(pal.text_muted),
+                                    );
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if toggle_switch(
+                                            ui,
+                                            &pal,
+                                            &mut self.config.global_hotkeys_enabled,
+                                            pal.accent,
+                                        )
+                                        .changed()
+                                        {
+                                            cfg_changed = true;
+                                        }
+                                    },
+                                );
+                            });
+
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                let png_path_disp = st.live_png_path.clone().unwrap_or_else(|| {
+                                    AppConfig::config_dir()
+                                        .join("live_fake_desktop.png")
+                                        .to_string_lossy()
+                                        .to_string()
+                                });
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new(
+                                            "实时同步导出 live_fake_desktop.png（OBS 图像源联动）",
+                                        )
+                                        .size(12.0)
+                                        .color(pal.text_primary),
+                                    );
+                                    ui.label(
+                                        RichText::new(png_path_disp)
+                                            .size(10.5)
+                                            .monospace()
+                                            .color(pal.text_muted),
+                                    );
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if toggle_switch(
+                                            ui,
+                                            &pal,
+                                            &mut self.config.sync_live_png,
+                                            pal.accent,
+                                        )
+                                        .changed()
+                                        {
+                                            cfg_changed = true;
+                                        }
+                                    },
+                                );
+                            });
+                        });
+
+                        // 卡片 3：方案分享、高清导出与配置目录（5 按钮单行整齐排布）
+                        inspector_card(ui, &pal, "方案分享、导出与工具", |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if secondary_button(ui, &pal, "导出方案", Some(96.0), 28.0)
+                                    .on_hover_text(
+                                        "将当前假桌面导出为 .dcscene.json 便于备份或跨设备分享",
+                                    )
+                                    .clicked()
+                                {
+                                    req_export_scene = true;
+                                }
+                                if secondary_button(ui, &pal, "导入方案", Some(96.0), 28.0)
+                                    .on_hover_text(
+                                        "从 .dcscene.json 文件导入假桌面方案（自动避免 ID 冲突）",
+                                    )
+                                    .clicked()
+                                {
+                                    req_import_scene = true;
+                                }
+                                if secondary_button(ui, &pal, "导出 PNG", Some(96.0), 28.0)
+                                    .on_hover_text("按当前显示器原生分辨率导出当前假桌面高清 PNG")
+                                    .clicked()
+                                {
+                                    req_export_png = true;
+                                }
+                                if secondary_button(ui, &pal, "配置目录", Some(96.0), 28.0)
+                                    .on_hover_text(
+                                        "在系统文件管理器中打开持久化配置与实时 PNG 目录",
+                                    )
+                                    .clicked()
+                                {
+                                    open_directory_in_file_manager(&AppConfig::config_dir());
+                                }
+                                if secondary_button(ui, &pal, "复制诊断", Some(96.0), 28.0)
+                                    .on_hover_text(
+                                        "复制系统版本、拓扑与能力矩阵摘要，方便反馈兼容问题",
+                                    )
+                                    .clicked()
+                                {
+                                    req_copy_diag = true;
+                                }
+                            });
+                        });
+                    });
+            });
+
+        self.show_compat_modal = open;
+
+        if cfg_changed {
+            self.push_to_engine_now();
+            self.save_config_now();
+        }
+        if req_export_scene {
+            let scene = self.config.active_scene().clone();
+            let default_name = format!("{}.dcscene.json", sanitize_filename(&scene.name));
+            self.spawn_file_picker(ctx, FilePickTarget::ExportScenePreset { scene }, move || {
+                rfd::FileDialog::new()
+                    .set_title("导出 DeskCloak 假桌面方案")
+                    .set_file_name(&default_name)
+                    .add_filter("DeskCloak 方案", &["json"])
+                    .save_file()
+            });
+        }
+        if req_import_scene {
+            self.spawn_file_picker(ctx, FilePickTarget::ImportScenePreset, || {
+                rfd::FileDialog::new()
+                    .set_title("导入 DeskCloak 假桌面方案")
+                    .add_filter("DeskCloak 方案", &["json"])
+                    .pick_file()
+            });
+        }
+        if req_export_png {
+            let scene = self.config.active_scene().clone();
+            let (w, h) = st
+                .monitors
+                .get(self.selected_monitor_idx)
+                .or_else(|| st.monitors.first())
+                .map(|m| (m.width.clamp(640, 3840) as u32, m.height.clamp(360, 2160) as u32))
+                .unwrap_or((1920, 1080));
+            let default_name = format!("{}_{w}x{h}.png", sanitize_filename(&scene.name));
+            self.spawn_file_picker(
+                ctx,
+                FilePickTarget::ExportDesktopPng {
+                    scene,
+                    width: w,
+                    height: h,
+                },
+                move || {
+                    rfd::FileDialog::new()
+                        .set_title("导出高清假桌面 PNG")
+                        .set_file_name(&default_name)
+                        .add_filter("PNG 图片", &["png"])
+                        .save_file()
+                },
+            );
+        }
+        if req_copy_diag {
+            let summary = format!(
+                "DeskCloak v{}\nOS: {} ({})\nDesktop: {}\nTopology: {}\nMonitors: {}\nGrid: {}x{}px\nDualViewStealth: {}\nConsoleExclude: {}\nHotkeysRegistered: {}\nLivePngSync: {}\nConfigDir: {}",
+                env!("CARGO_PKG_VERSION"),
+                st.os_env.os_name,
+                st.os_env.os_version,
+                st.os_env.desktop_env,
+                st.desktop_desc,
+                st.monitors.len(),
+                st.desktop_icon_grid_px.0,
+                st.desktop_icon_grid_px.1,
+                st.capabilities.native_dual_view_stealth,
+                st.capabilities.capture_excluded_console,
+                st.hotkeys_registered,
+                self.config.sync_live_png,
+                AppConfig::config_dir().display()
+            );
+            ctx.copy_text(summary);
+            self.set_toast("已复制系统兼容诊断报告到剪贴板");
+        }
+    }
+
+    // =========================================================================
+    // 独立假桌面投影窗口（全平台通用 OBS 窗口采集输出，适配 macOS/Linux/老 Win10）
+    // =========================================================================
+    fn draw_projection_viewport(&mut self, ctx: &egui::Context) {
+        if !self.show_projection_viewport || self.ui_shot_path.is_some() {
+            return;
+        }
+        let tex_info = self.preview_tex.as_ref().map(|t| (t.id(), t.size_vec2()));
+        let mut close_req = false;
+
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("deskcloak_standalone_projection"),
+            egui::ViewportBuilder::default()
+                .with_title("DeskCloak · 假桌面独立输出（OBS 窗口采集）")
+                .with_inner_size([1280.0, 720.0])
+                .with_min_inner_size([480.0, 270.0]),
+            |vctx, class| {
+                if vctx.input(|i| i.viewport().close_requested()) {
+                    close_req = true;
+                }
+                let paint_body = |ui: &mut Ui| {
+                    let rect = ui.max_rect();
+                    ui.painter().rect_filled(rect, CornerRadius::ZERO, Color32::BLACK);
+                    if let Some((tid, sz)) = tex_info {
+                        let aspect = sz.x / sz.y.max(1.0);
+                        let avail = rect.size();
+                        let (dw, dh) = if avail.x / avail.y.max(1.0) > aspect {
+                            (avail.y * aspect, avail.y)
+                        } else {
+                            (avail.x, avail.x / aspect)
+                        };
+                        let dst = Rect::from_center_size(rect.center(), Vec2::new(dw, dh));
+                        ui.painter().image(
+                            tid,
+                            dst,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    }
+                };
+
+                if class == egui::ViewportClass::Embedded {
+                    egui::Window::new("DeskCloak · 假桌面独立输出")
+                        .default_size([640.0, 360.0])
+                        .show(vctx, paint_body);
+                } else {
+                    egui::CentralPanel::default()
+                        .frame(Frame::new().fill(Color32::BLACK).inner_margin(Margin::ZERO))
+                        .show(vctx, paint_body);
+                }
+            },
+        );
+
+        if close_req {
+            self.show_projection_viewport = false;
+        }
+    }
 }
 
 impl eframe::App for DeskCloakApp {
@@ -2827,7 +3548,7 @@ impl eframe::App for DeskCloakApp {
         }
 
         let st = self.engine.status();
-        let monitors = st.monitors;
+        let monitors = st.monitors.clone();
         let icon_grid = self.current_icon_grid(&monitors, st.desktop_icon_grid_px);
         self.poll_file_picker(icon_grid);
 
@@ -2836,6 +3557,8 @@ impl eframe::App for DeskCloakApp {
         self.draw_right_inspector(ctx);
         self.draw_center_canvas(ctx, &monitors, icon_grid);
         self.draw_verify_modal(ctx, &monitors);
+        self.draw_compat_modal(ctx, &st);
+        self.draw_projection_viewport(ctx);
 
         if let Some(shot_path) = self.ui_shot_path.clone() {
             self.ui_shot_frames += 1;
@@ -2859,6 +3582,22 @@ impl eframe::App for DeskCloakApp {
             let _ = self.config.save();
         }
         self.engine.shutdown();
+    }
+}
+
+fn sanitize_filename(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| match c {
+            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            _ => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "deskcloak_scene".into()
+    } else {
+        trimmed.to_string()
     }
 }
 
@@ -3175,6 +3914,11 @@ mod ui_interaction_tests {
             show_verify_modal: false,
             verify_tex: None,
             verify_msg: String::new(),
+            show_compat_modal: false,
+            show_projection_viewport: false,
+            history: SceneHistory::new(50),
+            drag_start_snapshot: None,
+            last_inspector_edit_at: None,
             renaming_scene: false,
             focus_rename_box: false,
             scroll_to_active_scene: false,
@@ -3373,6 +4117,57 @@ mod ui_interaction_tests {
             }
         );
         assert_eq!(reloaded.active_scene().bg_memory.solid_color, [16, 34, 38]);
+
+        app.engine.shutdown();
+        let _ = std::fs::remove_file(&cfg_path);
+    }
+
+    #[test]
+    fn test_ui_undo_redo_and_compat_modal() {
+        let cfg_path = std::env::temp_dir().join("deskcloak_headless_undo_test.json");
+        let _ = std::fs::remove_file(&cfg_path);
+        let (ctx, mut app) = make_headless_app(cfg_path.clone());
+        let init_count = app.config.active_scene().items.len();
+
+        // 添加一个摆件并验证撤销/重做
+        app.add_item(DesktopItem {
+            id: 0,
+            x: 0.4,
+            y: 0.4,
+            w: 0.1,
+            h: 0.1,
+            opacity: 1.0,
+            visible: true,
+            locked: false,
+            kind: ItemKind::FakeIcon {
+                label: "撤销测试图标".into(),
+                icon: IconSource::Builtin {
+                    icon: BuiltinIcon::Folder,
+                },
+                text_color: [255, 255, 255],
+            },
+        });
+        assert_eq!(app.config.active_scene().items.len(), init_count + 1);
+        assert!(app.history.can_undo());
+
+        app.perform_undo();
+        assert_eq!(app.config.active_scene().items.len(), init_count);
+        assert!(app.history.can_redo());
+
+        app.perform_redo();
+        assert_eq!(app.config.active_scene().items.len(), init_count + 1);
+
+        // 打开系统兼容与诊断弹窗并跑帧验证零崩溃渲染
+        app.show_compat_modal = true;
+        let st = app.engine.status();
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 780.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |c| {
+            app.draw_compat_modal(c, &st);
+        });
+        assert!(app.show_compat_modal);
 
         app.engine.shutdown();
         let _ = std::fs::remove_file(&cfg_path);

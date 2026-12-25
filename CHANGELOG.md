@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.7.0 (2026-12-25)
+
+* 新增画布与属性编辑 **撤销 / 重做历史栈**（最多保留 50 步，支持连续拖拽与滑块防抖合并），画布顶栏新增快捷撤销/重做图标按钮，支持 `Ctrl+Z` 与 `Ctrl+Y` / `Ctrl+Shift+Z`（macOS 自动兼容 `Cmd`）。
+* 新增 **方案预设分享与高清导出**：支持将任意假桌面方案导出为 `.dcscene.json` 或跨设备导入（自动去重方案 ID 与摆件 ID），并支持一键按当前显示器原生分辨率导出高清假桌面 PNG。
+* 新增全平台通用的 **「独立假桌面投影窗口」**（基于独立次级 Viewport 实时无边距输出，适配 macOS、Linux Wayland/X11 与 Windows 10 `< 19041` 的 OBS 窗口采集场景）。
+* 新增 **「系统兼容与诊断」面板**（顶栏盾牌按钮与画布底栏均可一键打开）：实时展示精确操作系统版本/Build、桌面拓扑与能力矩阵、全局快捷键注册状态开关、实时 PNG 联动路径、配置目录快捷入口及一键复制诊断报告。
+* 升级 GitHub Actions 发布流水线为 **Windows / macOS / Linux 三端构建与测试矩阵**（`windows-latest` / `macos-latest` / `ubuntu-latest`）。
+
 ## v0.6.0 (2026-12-25)
 
 * 引入 `ntdll!RtlGetVersion` 精准系统版本与 Build 探测（不受 manifest 伪装影响），实现 Windows 10 1809 / 1903–1909 / 2004–22H2 / Windows 11 21H2–23H2 / 24H2+ 分级兼容：
